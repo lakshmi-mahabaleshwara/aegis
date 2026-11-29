@@ -269,8 +269,9 @@ class TestSyntheticVendorString(unittest.TestCase):
         return classifier
 
     def test_vendor_string_is_kept_as_ocr_reads_it(self):
-        variants = ["SYNTHETIC - DEID - TUTOR", "SYNTHETIC-DEID-TUTORIAL",
-                    "synthetic deid tutorial", "SYNTHETIC-DEID-TUTOR"]
+        # OCR spaces the hyphens and drops trailing letters of the last word.
+        variants = ["SYNTHETIC - DEID - TUTOR", "SYNTHETIC-DEID - TUTO", "SYNTHETIC-DEID-TUTORIAL",
+                    "synthetic deid tutorial", "SYNTHETIC-DEID-TUT", "SYNTHETIC-DEID"]
         classifier = self._ner_flags_everything()
         self.assertEqual(classifier.classify_texts(variants), [False] * len(variants))
         self.assertEqual(classifier.classify_line(["Manufacturer:", "SYNTHETIC - DEID - TUTOR"])[1], False)

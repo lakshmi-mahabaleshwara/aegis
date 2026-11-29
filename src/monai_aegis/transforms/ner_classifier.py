@@ -74,6 +74,10 @@ class PHIClassifier:
         # no network calls, even for revision/update checks.
         self.local_files_only = as_bool(ner_config.get('local_files_only'), default=False)
         self.device = ner_config.get('device', 'cpu')
+        # GPU only: NER texts of one image go to the model in batches of this
+        # size instead of one call per text. On CPU every text keeps its own
+        # call. 0 (or 1) = one call per text on every device.
+        self.gpu_batch_size = int(ner_config.get('gpu_batch_size', 32) or 0)
 
         # Load all classification rules from config
         self.phi_labels = set(ner_config.get('phi_labels', []))
@@ -185,6 +189,49 @@ class PHIClassifier:
         if not_phi:
             logger.info("NER labels treated as non-PHI (not in ner.phi_labels): %s", not_phi)
 
+    def _batches_on(self, pipe: Any) -> bool:
+        """True when NER should batch: the loaded model runs on a GPU and
+        ``ner.gpu_batch_size`` is above 1.
+
+        Decided from the device the model actually loaded on, not the config
+        string. On CPU the forward pass is compute-bound, so batching saves
+        little and padding adds work: each text keeps its own call there.
+        """
+        device_type = getattr(getattr(pipe, 'device', None), 'type', None)
+        return self.gpu_batch_size > 1 and isinstance(device_type, str) and device_type != 'cpu'
+
+    def _run_ner(self, texts: List[str]) -> List[Any]:
+        """NER entities for each text, or the exception that text raised.
+
+        On a GPU the texts go to the model in batches of ``ner.gpu_batch_size``
+        (one call for all the texts of an image, instead of one per text). If a
+        batched call fails, its texts are retried one at a time, so an error
+        only affects the text that caused it, as with per-text calls. Callers
+        treat an exception as PHI (fail closed).
+        """
+        if not texts:
+            return []
+        try:
+            pipe = self.pipeline
+        except Exception as exc:
+            return [exc] * len(texts)
+        if len(texts) > 1 and self._batches_on(pipe):
+            try:
+                out = pipe(list(texts), batch_size=self.gpu_batch_size)
+                if not isinstance(out, list) or len(out) != len(texts):
+                    raise ValueError(f"batched NER returned {type(out).__name__}, not {len(texts)} results")
+                return out
+            except Exception as exc:
+                logger.warning("Batched NER failed (%s); retrying %d texts one at a time",
+                               type(exc).__name__, len(texts))
+        results = []
+        for text in texts:
+            try:
+                results.append(pipe(text))
+            except Exception as exc:
+                results.append(exc)
+        return results
+
     def _is_age(self, text: str) -> bool:
         """Check if text matches an age pattern (redacted ahead of clinical rules)."""
         return any(p.search(text) for p in self.age_patterns)
@@ -226,41 +273,73 @@ class PHIClassifier:
         Returns:
             One flag per fragment — True if line context marks it as PHI.
         """
-        parts = [f.strip() for f in fragments]
-        offsets, pos = [], 0
-        for part in parts:
-            offsets.append((pos, pos + len(part)))
-            pos += len(part) + 1
-        line = " ".join(parts)
-        protected = [not part or self._is_clinical(part) for part in parts]
-        if not line.strip() or all(protected):
-            return [False] * len(parts)
+        return self.classify_lines([fragments])[0]
 
-        spans = []
-        for pattern in self.age_patterns + self.phi_heuristic_patterns:
-            spans.extend(m.span() for m in pattern.finditer(line))
+    def classify_lines(self, lines: List[List[str]]) -> List[List[bool]]:
+        """:meth:`classify_line` for several lines, e.g. every split line of
+        one image. On a GPU their NER runs as one batched call; on CPU each
+        line has its own call. Results are the same either way.
 
-        # Same short-text context wrapping as classify_texts.
-        prefix = "The report mentions " if len(line.split()) <= 3 else ""
-        try:
-            for ent in self.pipeline(f"{prefix}{line}." if prefix else line):
-                label = ent['entity_group'].replace('B-', '').replace('I-', '')
-                if label not in self.phi_labels:
-                    continue
-                start, end = ent.get('start'), ent.get('end')
-                if start is None or end is None:
-                    spans.append((0, len(line)))       # no offsets: whole line
-                else:
-                    spans.append((start - len(prefix), end - len(prefix)))
-        except Exception as e:
-            logger.error("NER line classification error for %s: %s",
-                         self._safe(line), type(e).__name__)
-            spans.append((0, len(line)))
+        Args:
+            lines: Each line's fragments, left to right.
 
-        return [
-            not prot and any(s < b and a < e for s, e in spans)
-            for (a, b), prot in zip(offsets, protected)
-        ]
+        Returns:
+            One list of flags per line, one flag per fragment.
+        """
+        prepared = []                  # per line: None, or (offsets, line, protected, prefix, spans)
+        ner_texts, ner_lines = [], []  # NER input text, and the index of the line it belongs to
+        for li, fragments in enumerate(lines):
+            parts = [f.strip() for f in fragments]
+            offsets, pos = [], 0
+            for part in parts:
+                offsets.append((pos, pos + len(part)))
+                pos += len(part) + 1
+            line = " ".join(parts)
+            protected = [not part or self._is_clinical(part) for part in parts]
+            if not line.strip() or all(protected):
+                prepared.append(None)
+                continue
+
+            spans = []
+            for pattern in self.age_patterns + self.phi_heuristic_patterns:
+                spans.extend(m.span() for m in pattern.finditer(line))
+
+            # Same short-text context wrapping as classify_texts.
+            prefix = "The report mentions " if len(line.split()) <= 3 else ""
+            prepared.append((offsets, line, protected, prefix, spans))
+            ner_texts.append(f"{prefix}{line}." if prefix else line)
+            ner_lines.append(li)
+
+        entities_by_line = dict(zip(ner_lines, self._run_ner(ner_texts)))
+        results = []
+        for li, prep in enumerate(prepared):
+            if prep is None:
+                results.append([False] * len(lines[li]))
+                continue
+            offsets, line, protected, prefix, spans = prep
+            try:
+                entities = entities_by_line[li]
+                if isinstance(entities, Exception):
+                    raise entities
+                for ent in entities:
+                    label = ent['entity_group'].replace('B-', '').replace('I-', '')
+                    if label not in self.phi_labels:
+                        continue
+                    start, end = ent.get('start'), ent.get('end')
+                    if start is None or end is None:
+                        spans.append((0, len(line)))       # no offsets: whole line
+                    else:
+                        spans.append((start - len(prefix), end - len(prefix)))
+            except Exception as e:
+                logger.error("NER line classification error for %s: %s",
+                             self._safe(line), type(e).__name__)
+                spans.append((0, len(line)))
+
+            results.append([
+                not prot and any(s < b and a < e for s, e in spans)
+                for (a, b), prot in zip(offsets, protected)
+            ])
+        return results
 
     def classify_texts(self, texts: List[str]) -> List[bool]:
         """
@@ -311,7 +390,8 @@ class PHIClassifier:
             results.append(None)  # placeholder
             texts_for_ner.append((i, text))
 
-        # Batch NER classification for remaining texts
+        # NER for the remaining texts: one batched call on a GPU, one call
+        # per text on CPU (see _run_ner).
         if texts_for_ner:
             ner_texts = [t for _, t in texts_for_ner]
             # Wrap short fragments in context to help the NER model
@@ -319,10 +399,11 @@ class PHIClassifier:
                 f"The report mentions {t}." if len(t.split()) <= 3 else t
                 for t in ner_texts
             ]
-            
-            for (idx, orig_text), ctx_text in zip(texts_for_ner, contextualized):
+
+            for (idx, orig_text), entities in zip(texts_for_ner, self._run_ner(contextualized)):
                 try:
-                    entities = self.pipeline(ctx_text)
+                    if isinstance(entities, Exception):
+                        raise entities
                     is_phi = any(
                         ent['entity_group'].replace('B-', '').replace('I-', '') in self.phi_labels
                         for ent in entities

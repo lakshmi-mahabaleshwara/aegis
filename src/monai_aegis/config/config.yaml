@@ -94,6 +94,11 @@ ner:
   # Prefetch with scripts/prefetch_models.py first.
   local_files_only: '${AEGIS_HF_OFFLINE:false}'
   device: '${AEGIS_DEVICE:cpu}'  # options: 'cpu', 'cuda', 'mps'
+  # GPU only: the NER texts of one image go to the model in batches of this
+  # size, instead of one call per OCR fragment (fewer, fuller GPU calls).
+  # On CPU each fragment keeps its own call. Same results either way.
+  # 0 = one call per fragment on every device.
+  gpu_batch_size: 32
 
   # Line context. OCR splits a text line into word groups, and a fragment
   # judged alone can lose what makes it PHI: "Brandy S." after "Robinson,",
@@ -173,12 +178,14 @@ ner:
     - '^\d+\.\d+$'                                      # Standalone decimals
     - '^\d+\.?\d*\s*(cm|mm|MHz)$'                       # Measurements
     - '(?i)^(Adult|Pediatric)\s+(ABD|OB|GYN|CARD)'      # Exam types
-    # Vendor string burnt in by notebooks/synthetic_phi_generation.ipynb
-    # (OCR reads it as "SYNTHETIC - DEID - TUTOR"). NER tags its unfamiliar
+    # Vendor string "SYNTHETIC-DEID-TUTORIAL" burnt in by
+    # notebooks/synthetic_phi_generation.ipynb. NER tags its unfamiliar
     # all-caps words as HCW (a person), so it needs an explicit keep rule.
+    # OCR spaces the hyphens and cuts the last word short ("SYNTHETIC - DEID
+    # - TUTOR", "SYNTHETIC-DEID - TUTO"), so any prefix of it is accepted.
     # Anchored at both ends: a fragment that also carries other text is
     # still classified normally.
-    - '(?i)^SYNTHETIC[\s-]*DEID[\s-]*TUTOR(IAL)?$'
+    - '(?i)^SYNTHETIC[\s-]*DEID(?:[\s-]*TUT\w{0,5})?$'
 
   # Heuristic regex patterns for PHI in short OCR fragments (redacted)
   phi_heuristic_patterns:

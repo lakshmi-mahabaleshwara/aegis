@@ -112,7 +112,8 @@ def _apply_line_context(
     """OR per-fragment PHI flags with flags from whole-line classification.
 
     See :meth:`PHIClassifier.classify_line`. Only lines with two or more
-    fragments, at least one of them not yet flagged, are re-classified.
+    fragments, at least one of them not yet flagged, are re-classified, all
+    in one :meth:`PHIClassifier.classify_lines` call (batched on a GPU).
     Controlled by ``ner.line_context`` (default on) and
     ``ner.line_gap_ratio``.
     """
@@ -122,10 +123,13 @@ def _apply_line_context(
         return phi_flags
     gap_ratio = float(ner_cfg.get('line_gap_ratio', 1.5))
     flags = list(phi_flags)
-    for line in group_text_lines([bbox for bbox, _, _ in results], gap_ratio=gap_ratio):
-        if len(line) < 2 or all(flags[i] for i in line):
-            continue
-        line_flags = ner_classifier.classify_line([results[i][1] for i in line])
+    # Lines are disjoint, so which lines need re-judging can be decided up front.
+    todo = [line for line in group_text_lines([bbox for bbox, _, _ in results], gap_ratio=gap_ratio)
+            if len(line) >= 2 and not all(flags[i] for i in line)]
+    if not todo:
+        return flags
+    all_line_flags = ner_classifier.classify_lines([[results[i][1] for i in line] for line in todo])
+    for line, line_flags in zip(todo, all_line_flags):
         for i, flagged in zip(line, line_flags):
             if flagged is True:
                 flags[i] = True
@@ -829,7 +833,9 @@ class RedactPixelPHI(Transform):
             phi_pixels,
         )
 
-        return result.astype(orig_dtype), stats
+        # copy=False: result is already a private copy, usually of orig_dtype;
+        # a second full-volume copy here doubled the peak for long cine loops.
+        return result.astype(orig_dtype, copy=False), stats
 
 
 # ---------------------------------------------------------------------------
@@ -915,8 +921,11 @@ class RedactPixelPHId(MapTransform):
                 us_phi_mask = d.get(ck(key, ckeys.US_PHI_MASK))
                 if us_phi_mask is not None:
                     # Mask the diagnostic region before OCR so EasyOCR
-                    # only processes the annotation/overlay areas.
-                    original_pixels = pixel_array.copy()
+                    # only processes the annotation/overlay areas. The input
+                    # itself is the original: it is never modified (OCR runs
+                    # on the masked copy below, and redact() works on its own
+                    # copy), so it needs no copy of its own.
+                    original_pixels = pixel_array
                     # Zero out diagnostic pixels (mask=False) across all channels
                     if pixel_array.ndim == 3:
                         # (C, H, W) — broadcast mask over channels
@@ -937,10 +946,12 @@ class RedactPixelPHId(MapTransform):
 
                 # --- Restore diagnostic region pixels after OCR ---
                 if us_phi_mask is not None:
-                    if redacted.ndim == 3:
-                        redacted[:, ~us_phi_mask] = original_pixels[:, ~us_phi_mask]
-                    elif redacted.ndim == 4:
-                        redacted[:, :, ~us_phi_mask] = original_pixels[:, :, ~us_phi_mask]
+                    pixel_array = original_pixels          # drop the masked OCR copy
+                    if redacted.ndim in (3, 4):
+                        # In place, broadcasting the (H, W) mask over channels
+                        # and frames: no full-size temporary, unlike fancy
+                        # indexing.
+                        np.copyto(redacted, original_pixels, where=~us_phi_mask)
 
                 # Store redaction stats for downstream routing
                 if us_phi_mask is not None:
@@ -954,7 +965,7 @@ class RedactPixelPHId(MapTransform):
                     diff = np.any(compare_src != redacted, axis=0)
                 else:
                     diff = compare_src != redacted
-                redaction_mask = diff.astype(np.uint8)
+                redaction_mask = diff.view(np.uint8)       # 0/1, without another copy
                 d[ck(key, ckeys.REDACTION_MASK)] = redaction_mask
 
                 # Preserve MetaTensor
