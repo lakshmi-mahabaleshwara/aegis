@@ -235,6 +235,7 @@ ner:
                                   # pinned so the model cannot silently change under a deployment
   local_files_only: '${AEGIS_HF_OFFLINE:false}'  # true → resolve from local HF cache, zero network calls
   device: '${AEGIS_DEVICE:cpu}'   # 'cpu', 'cuda', or 'mps'
+  gpu_batch_size: 32              # GPU only: batch an image's NER texts; CPU keeps one call per text; 0 = off
   line_context: true              # also classify each OCR line's fragments together
   line_gap_ratio: 1.5             # max gap between fragments of one line (text heights)
   phi_labels:                     # NER entity types treated as PHI — must be labels

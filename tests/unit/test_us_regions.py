@@ -335,6 +335,48 @@ class TestPixelRedactionWithUSMask(unittest.TestCase):
             "Diagnostic pixels should be restored after OCR"
         )
 
+    @patch('monai_aegis.transforms.pixel.detect_text')
+    @patch('monai_aegis.transforms.pixel.apply_redaction')
+    def test_cine_loop_masked_redaction_leaves_input_untouched(self, mock_apply, mock_detect):
+        """(C, D, H, W) with a US mask: PHI zone redacted on every frame,
+        diagnostic region restored on every frame, and the input array,
+        which also serves as the original for the restore, never modified."""
+        from monai_aegis.transforms.pixel import RedactPixelPHId
+
+        config = {
+            'ocr': {'languages': ['en'], 'confidence_threshold': 0.4},
+            'safelist': [],
+        }
+        scrubber = RedactPixelPHId(keys=['image'], config=config)
+
+        test_data = np.full((1, 6, 100, 100), 200.0, dtype=np.float32)   # 6 frames
+        before = test_data.copy()
+        us_mask = np.zeros((100, 100), dtype=bool)
+        us_mask[:, 50:] = True                    # right half: PHI zone
+
+        mock_detect.return_value = ([], {
+            'total_detections': 0, 'low_confidence_count': 0,
+            'safelisted_count': 0, 'redacted_count': 0,
+        })
+        # OCR "finds" text everywhere it looks: the whole (masked) keyframe is zeroed.
+        mock_apply.return_value = np.zeros((100, 100), dtype=np.float32)
+
+        result = scrubber({
+            'image': test_data,
+            'image_meta_dict': {'filename_or_obj': 'cine.dcm'},
+            'image_us_phi_mask': us_mask,
+        })
+        output = np.asarray(result['image'])
+
+        np.testing.assert_array_equal(test_data, before, "input array was modified")
+        self.assertEqual(output.shape, (1, 6, 100, 100))
+        self.assertTrue(np.all(output[:, :, :, :50] == 200.0), "diagnostic region not restored")
+        self.assertTrue(np.all(output[:, :, :, 50:] == 0.0), "PHI zone not redacted on every frame")
+        mask = result['image_redaction_mask']
+        self.assertEqual(mask.dtype, np.uint8)
+        self.assertEqual(int(mask.sum()), 6 * 100 * 50)
+        self.assertTrue(np.all(mask[:, :, :, 50:] == 1) and not mask[:, :, :, :50].any())
+
 
 class TestSeriesModeUnion(unittest.TestCase):
     """Tests for RedactByUSRegionsd series-mode union across all datasets."""

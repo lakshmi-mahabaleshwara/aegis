@@ -59,6 +59,20 @@ that affect output are called out explicitly under **Changed**.
   `DATE`, `PHONE`; `VENDOR` deliberately excluded), and the classifier checks
   it against the loaded model at startup — warning on dead labels and failing
   closed (treating text as PHI) when nothing overlaps.
+- **Memory use on long cine loops roughly halved.** Each file's arrays
+  stayed in memory while the next file was processed (a `for` loop keeps
+  its previous item until the next one is ready), so two large cine loops
+  in a row held both at once: about 3 GB left over from a 366 MB, 466-frame
+  loop when the next one started. On a 12.7 GB Colab runtime, which has no
+  memory compression or swap, this could kill the kernel partway through
+  a run. The runners now free each item once the next one is requested,
+  and `api.deidentify` frees the previous result before loading the next
+  file. Pixel redaction also stopped making extra full-volume copies: a
+  second copy on return from volume redaction, a duplicate of the original
+  in the ultrasound-mask path, a full-size temporary when restoring the
+  diagnostic region, and a copy of the redaction mask. Peak memory for two
+  large cine loops back to back fell from 7.4 GB to 5.0 GB. Output is
+  byte-identical.
 - **Ground-truth reports are crash-safe.** Report rows now stream to disk per
   file instead of being written once at the end, so an interrupted run keeps
   the rows of every completed file. Applies to the DICOM and image runners,
@@ -80,7 +94,18 @@ that affect output are called out explicitly under **Changed**.
 - The vendor string written by `notebooks/synthetic_phi_generation.ipynb`
   (`SYNTHETIC-DEID-TUTORIAL`) is no longer redacted from burnt-in text. NER
   tagged its all-caps words as a person (`HCW`); a fully anchored
-  `ner.clinical_patterns` entry now keeps exactly that string.
+  `ner.clinical_patterns` entry now keeps exactly that string, including
+  the shortened forms OCR produces (`SYNTHETIC-DEID - TUTO`).
+- **NER is batched per image on a GPU.** When the NER model runs on a GPU
+  (`ner.device: cuda` or `mps`), the texts of an image now go to the model
+  together instead of in one call per OCR fragment: one call for the
+  fragments and one for all split lines (`ner.gpu_batch_size`, default 32
+  texts per batch). On CPU every text keeps its own call. Redaction output
+  is unchanged: entities and decisions match per-text calls. If a batched
+  call fails, its texts are retried one at a time, so an error still only
+  fails closed on the text that caused it. `ner.gpu_batch_size: 0` restores
+  one call per text on a GPU. transformers still prints its "pipelines
+  sequentially on GPU" hint once, because Aegis calls the model per image.
 
 ## [0.2.0] - 2026-07-24
 

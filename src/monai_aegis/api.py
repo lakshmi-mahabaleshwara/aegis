@@ -195,6 +195,9 @@ def deidentify(
     entries: List[Dict[str, Any]] = []
     for path, kind in targets:
         name = os.path.basename(path)
+        # Free the previous file's pixel arrays before this one is loaded;
+        # otherwise both are in memory at once (several GB for cine loops).
+        result = None
         try:
             if kind not in pipelines:
                 pipelines[kind] = _build_pipeline(kind, resolved_config_path, input_dir, str(out_dir), resolved_overlay)

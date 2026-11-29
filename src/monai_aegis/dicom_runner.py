@@ -120,6 +120,14 @@ def _build_runner_paths(config_path: str, folder_key: str) -> tuple[dict[str, An
 
 
 def _run_dataloader(data_list: list[dict[str, Any]], pipeline: Any, num_workers: int) -> Iterable[dict[str, Any]]:
+    """Run the pipeline over ``data_list``, yielding one result dict per item.
+
+    Each yielded dict is emptied when the caller asks for the next item: a
+    ``for`` loop still holds its previous item while the next one is being
+    processed, so without this one file's pixel arrays (several GB for a long
+    cine loop) stayed in memory while the next file was loaded and redacted.
+    Callers must finish with an item inside the loop body.
+    """
     dataset = Dataset(data=data_list, transform=SafeTransformPipeline(pipeline))
     dataloader = DataLoader(
         dataset,
@@ -128,7 +136,10 @@ def _run_dataloader(data_list: list[dict[str, Any]], pipeline: Any, num_workers:
         collate_fn=simple_collate,
     )
     for batch in dataloader:
-        yield from batch
+        for item in batch:
+            yield item
+            if isinstance(item, dict):
+                item.clear()
 
 
 def _resolve_file_path(data_dict: dict[str, Any]) -> str:
