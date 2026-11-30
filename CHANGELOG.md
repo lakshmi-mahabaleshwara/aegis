@@ -10,6 +10,18 @@ that affect output are called out explicitly under **Changed**.
 ## [Unreleased]
 
 ### Fixed
+- **Big Endian DICOMs could not be de-identified.** Every file in the
+  retired Explicit VR Big Endian transfer syntax (still found in old
+  archives) failed at the save step and went to the not-processed folder:
+  each output is written as Explicit VR Little Endian, and pydicom's
+  `save_as` refuses to change the byte order. Had it saved, the 16-bit
+  pixels would also have been byte-swapped (3402 became 18957), as the
+  scrub stored pydicom's big-endian array as it was. `inject_pixel_data`
+  now stores little-endian pixels and byte-swaps the file's other binary
+  values (OW, OF, OL, OD, OV; it refuses a UN value, whose layout is
+  unknown), and the savers write with `pydicom.dcmwrite`, which re-encodes
+  the numbers. Present since the first release; no PHI was exposed, since
+  these files were never written.
 - **Burnt-in PHI was not redacted in multi-frame DICOMs (cine loops).**
   A multi-frame file is its own one-file series, so it runs through the
   single-file pipeline, whose loader (`LoadDicomRaw`) only reshaped 2D and
@@ -73,6 +85,21 @@ that affect output are called out explicitly under **Changed**.
   diagnostic region, and a copy of the redaction mask. Peak memory for two
   large cine loops back to back fell from 7.4 GB to 5.0 GB. Output is
   byte-identical.
+- **A single large cine loop could still run out of memory.** An 857 MB
+  RGB loop (1,090 frames) was 3.3 GB as float32, and the single-file
+  pipeline held up to three such copies at once: 10.9 GB at the peak,
+  which killed a 12.7 GB Colab runtime. The DICOM loaders now keep pixels
+  in their stored dtype (see **Changed**) and take pydicom's decoded array
+  without copying it. Redaction zeros the PHI mask in the loader's own
+  volume instead of a copy (`RedactPixelPHId(inplace=True)`, set by the
+  pipeline builders; the default still copies), and with an ultrasound
+  mask OCR blanks the diagnostic region on each keyframe's copy instead
+  of on a copy of the whole volume. The header scrub no longer decodes
+  the pixels it just wrote back into another volume, and frees pydicom's
+  cached copy of the source pixels before `deepcopy` would copy it. Peak
+  memory for that file fell from 10.9 GB to 5.4 GB (Linux), and
+  redaction got faster (25 s vs 54 s on CPU). Output files and
+  reports are byte-identical.
 - **Ground-truth reports are crash-safe.** Report rows now stream to disk per
   file instead of being written once at the end, so an interrupted run keeps
   the rows of every completed file. Applies to the DICOM and image runners,
@@ -96,6 +123,19 @@ that affect output are called out explicitly under **Changed**.
   tagged its all-caps words as a person (`HCW`); a fully anchored
   `ner.clinical_patterns` entry now keeps exactly that string, including
   the shortened forms OCR produces (`SYNTHETIC-DEID - TUTO`).
+- **DICOM pixels stay in their stored dtype in memory.** `LoadDicomRaw`
+  and `LoadDicomSeries` return `uint8` for 8-bit data and
+  `uint16`/`int16` for 16-bit data instead of float32 (4× and 2× less
+  memory), and `ScrubDicomMetadatad` returns the scrubbed pixels in the
+  input's dtype (float32 input still gives float32). Nothing needed
+  floats: OCR gets its own normalized 8-bit copy of each keyframe,
+  redaction writes zeros, and output is written in the stored dtype.
+  `RedactPixelPHI` now gives OCR the same min-max-normalized image for
+  integer input as for float input, so OCR sees exactly what it did when
+  the loaders produced float32; a caller passing `uint8` arrays directly
+  used to have them OCR'd unnormalized. With torch older than 2.3, which
+  has no `uint16`, 16-bit unsigned data is still held as float32.
+  Image (JPEG/PNG) loaders are unchanged.
 - **NER is batched per image on a GPU.** When the NER model runs on a GPU
   (`ner.device: cuda` or `mps`), the texts of an image now go to the model
   together instead of in one call per OCR fragment: one call for the

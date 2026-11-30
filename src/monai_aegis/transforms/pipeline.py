@@ -92,8 +92,9 @@ def build_pipeline(
         # US Region Masking (scoped OCR for ultrasound fan geometry)
         RedactByUSRegionsd(keys=keys, config=config),
 
-        # Visual Redaction (EasyOCR + safelist/NER)
-        RedactPixelPHId(keys=keys, config=config),
+        # Visual Redaction (EasyOCR + safelist/NER). In place: the loader's
+        # array is only held here, and a cine loop's copy is GBs.
+        RedactPixelPHId(keys=keys, config=config, inplace=True),
 
         # Logical Redaction (DICOM metadata scrub)
         # Uses cached dataset, zero disk access
@@ -143,8 +144,8 @@ def build_series_pipeline(
         # US Region Masking (scoped OCR for ultrasound fan geometry)
         RedactByUSRegionsd(keys=keys, config=config),
 
-        # Logic: Keyframe OCR + pixel redaction
-        RedactPixelPHId(keys=keys, config=config),
+        # Logic: Keyframe OCR + pixel redaction, in place on the loader's volume
+        RedactPixelPHId(keys=keys, config=config, inplace=True),
 
         # Logic: Per-slice metadata scrub with geometry preservation
         ScrubDicomMetadatad(keys=keys, config=config),
@@ -223,8 +224,8 @@ def build_image_series_pipeline(
         # Ingestion: Load a standard image folder into a volume (C, D, H, W)
         LoadImageSeriesd(keys=keys, config=config, input_dir=input_dir, fs=fs),
 
-        # Logic: Keyframe OCR + pixel redaction
-        RedactPixelPHId(keys=keys, config=config),
+        # Logic: Keyframe OCR + pixel redaction, in place on the loader's volume
+        RedactPixelPHId(keys=keys, config=config, inplace=True),
 
         # Output: Slice volume back into Token folder / Original Name
         SaveImageSeriesd(keys=keys, output_dir=output_dir, input_dir=input_dir, output_ext=output_ext, fs=fs),

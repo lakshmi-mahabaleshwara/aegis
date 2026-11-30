@@ -21,7 +21,6 @@ from monai_aegis.config.storage import AegisFileSystem
 import numpy as np
 import pydicom
 import pydicom.uid
-import torch
 from monai.config import KeysCollection
 from monai.data import MetaTensor
 from monai.transforms import MapTransform, ThreadUnsafe, Transform
@@ -30,6 +29,7 @@ from monai.utils.enums import TransformBackends
 from monai_aegis.transforms.exceptions import SeriesLoadError, SeriesSaveError
 from monai_aegis.transforms import context_keys as ckeys
 from monai_aegis.transforms.context_keys import ck
+from monai_aegis.transforms.dicom_pixels import as_pixel_tensor, take_pixels
 
 __all__ = ["LoadDicomSeries", "LoadDicomSeriesd", "SaveDicomSeries", "SaveDicomSeriesd"]
 
@@ -117,9 +117,9 @@ class LoadDicomSeries(Transform):
         ds: pydicom.Dataset,
         uri: str,
     ) -> MetaTensor:
-        """Load a single multi-frame DICOM as a volume."""
+        """Load a single multi-frame DICOM as a volume, in its stored dtype, without a copy."""
         try:
-            pixel_array = ds.pixel_array.astype(np.float32)
+            pixel_array = take_pixels(ds)
         except Exception as e:
             raise SeriesLoadError(
                 f"Failed to read pixel data from multi-frame DICOM: {e}",
@@ -151,18 +151,22 @@ class LoadDicomSeries(Transform):
             'is_multiframe': True,
             'num_slices': int(ds.NumberOfFrames),
         }
-        return MetaTensor(torch.as_tensor(pixel_array), meta=meta)
+        return MetaTensor(as_pixel_tensor(pixel_array), meta=meta)
 
     def _load_multifile(
         self,
         datasets: List[pydicom.Dataset],
         uris: List[str],
     ) -> MetaTensor:
-        """Stack multiple single-frame DICOMs into a volume."""
+        """Stack multiple single-frame DICOMs into a volume, in their stored dtype.
+
+        Stacking copies the slices, so pydicom's per-slice cache stays: the
+        per-slice scrub reads each slice's dtype from it.
+        """
         slice_arrays = []
         for i, (ds, fp) in enumerate(zip(datasets, uris)):
             try:
-                arr = ds.pixel_array.astype(np.float32)
+                arr = ds.pixel_array
             except Exception as e:
                 raise SeriesLoadError(
                     f"Failed to read pixel data from slice {i}: {e}",
@@ -212,7 +216,7 @@ class LoadDicomSeries(Transform):
             'is_multiframe': False,
             'num_slices': len(datasets),
         }
-        return MetaTensor(torch.as_tensor(volume), meta=meta)
+        return MetaTensor(as_pixel_tensor(volume), meta=meta)
 
 
 # -----------------------------------------------------------------------
@@ -386,12 +390,14 @@ class SaveDicomSeries(Transform):
             else:
                 os.makedirs(os.path.dirname(out_path), exist_ok=True)
 
+            # dcmwrite, not save_as: save_as refuses to write a Big Endian file in
+            # the Little Endian syntax the scrub gives it; dcmwrite re-encodes it.
             try:
                 if self.fs is not None:
                     with self.fs.open_write(out_path) as f:
-                        ds.save_as(f)
+                        pydicom.dcmwrite(f, ds)
                 else:
-                    ds.save_as(out_path)
+                    pydicom.dcmwrite(out_path, ds)
             except Exception as e:
                 raise SeriesSaveError(
                     f"Failed to save slice {i}: {e}",

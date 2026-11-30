@@ -32,6 +32,7 @@ from monai_aegis.transforms.exceptions import (
 )
 from monai_aegis.transforms import context_keys as ckeys
 from monai_aegis.transforms.context_keys import ck
+from monai_aegis.transforms.dicom_pixels import as_pixel_tensor, take_pixels
 
 __all__ = [
     "LoadDicomRaw", "LoadDicomRawd", "SaveDicom", "SaveDicomd",
@@ -99,7 +100,9 @@ class LoadDicomRaw(Transform):
     Returns:
         MetaTensor in channel-first format: ``(C, H, W)`` for a single
         frame, ``(C, D, H, W)`` for a multi-frame file (e.g. an ultrasound
-        cine loop).
+        cine loop), in the dtype the pixels are stored in (see
+        :mod:`monai_aegis.transforms.dicom_pixels`). The decoded array is
+        detached from the dataset's ``pixel_array`` cache, not copied.
 
     Raises:
         DicomLoadError: If the DICOM file is corrupted, unreadable,
@@ -145,7 +148,7 @@ class LoadDicomRaw(Transform):
 
         if ds is not None:
             try:
-                pixel_array = ds.pixel_array.astype(np.float32)
+                pixel_array = take_pixels(ds)
             except Exception as e:
                 raise DicomLoadError(
                     f"Failed to read DICOM pixel data: {e}",
@@ -163,7 +166,7 @@ class LoadDicomRaw(Transform):
                 'patient_id': getattr(ds, 'PatientID', ''),
                 'study_date': getattr(ds, 'StudyDate', ''),
             }
-            return MetaTensor(torch.as_tensor(pixel_array), meta=meta)
+            return MetaTensor(as_pixel_tensor(pixel_array), meta=meta)
 
 
 class LoadDicomRawd(MapTransform):
@@ -318,14 +321,16 @@ class SaveDicom(Transform):
             is_cloud=self.fs is not None and self.fs.protocol != 'file'
         )
 
+        # dcmwrite, not save_as: save_as refuses to write a Big Endian file in
+        # the Little Endian syntax the scrub gives it; dcmwrite re-encodes it.
         try:
             if self.fs is not None:
                 self.fs.makedirs(self.fs.dirname(out_path))
                 with self.fs.open_write(out_path) as f:
-                    dataset.save_as(f)
+                    pydicom.dcmwrite(f, dataset)
             else:
                 os.makedirs(os.path.dirname(out_path), exist_ok=True)
-                dataset.save_as(out_path)
+                pydicom.dcmwrite(out_path, dataset)
         except Exception as e:
             raise DicomSaveError(
                 f"Failed to save scrubbed DICOM: {e}",

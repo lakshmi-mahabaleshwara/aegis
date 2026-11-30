@@ -7,6 +7,8 @@ PhotometricInterpretation, the exact PixelData bytes, windowing, transfer
 syntax, and the unsupported-shape error. Shape families are covered end to
 end through the transform by ``test_metadata_characterization.py``.
 """
+import os
+import tempfile
 import unittest
 
 import numpy as np
@@ -97,6 +99,110 @@ class TestBitDepth(unittest.TestCase):
         ds = _ds()
         inject_pixel_data(ds, np.zeros((2, 3), dtype=np.uint8))
         self.assertEqual(len(ds.PixelData), 2 * 3)
+
+
+class TestByteOrder(unittest.TestCase):
+    """The output is labelled Explicit VR Little Endian, so its bytes must be.
+
+    pydicom decodes a Big Endian file to a big-endian array (">u2"); storing
+    those bytes as they were would byte-swap every pixel of the output.
+    """
+
+    def test_big_endian_input_is_stored_little_endian(self):
+        for values in (np.array([[1, 258], [4095, 65535]], dtype=np.uint16),
+                       np.array([[-2, 300], [-1024, 3071]], dtype=np.int16)):
+            ds = _ds()
+            inject_pixel_data(ds, values.astype(values.dtype.newbyteorder(">")))
+            self.assertEqual(ds.file_meta.TransferSyntaxUID, pydicom.uid.ExplicitVRLittleEndian)
+            self.assertEqual(ds.PixelData, values.astype(values.dtype.newbyteorder("<")).tobytes())
+            np.testing.assert_array_equal(ds.pixel_array, values)
+            self.assertEqual(ds.PixelRepresentation, int(values.dtype == np.int16))
+
+    def test_input_array_keeps_its_byte_order(self):
+        values = np.arange(6, dtype=">u2").reshape(2, 3)
+        before = values.copy()
+        inject_pixel_data(_ds(), values)
+        self.assertEqual(values.dtype.str, ">u2")
+        np.testing.assert_array_equal(values, before)
+
+
+class TestBigEndianFiles(unittest.TestCase):
+    """A Big Endian file is saved as Explicit VR Little Endian with the same values.
+
+    Before, ``save_as`` refused to change the byte order, so every such file
+    failed at the save step and went to the not-processed folder.
+    """
+
+    LUT = np.arange(0, 4096, 16, dtype=np.uint16)
+
+    def _write_big_endian_file(self, folder, px):
+        ds = Dataset()
+        ds.file_meta = FileMetaDataset()
+        ds.file_meta.TransferSyntaxUID = pydicom.uid.ExplicitVRBigEndian
+        ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = "1.2.840.10008.5.1.4.1.1.7"
+        ds.SOPInstanceUID = ds.file_meta.MediaStorageSOPInstanceUID = "1.2.3.4"
+        ds.Modality = "OT"
+        ds.Rows, ds.Columns, ds.SamplesPerPixel = px.shape[1], px.shape[2], 1
+        ds.PhotometricInterpretation, ds.NumberOfFrames = "MONOCHROME2", px.shape[0]
+        ds.BitsAllocated = ds.BitsStored = 16
+        ds.HighBit, ds.PixelRepresentation = 15, 0
+        ds.SmallestImagePixelValue, ds.LargestImagePixelValue = 3, 3999   # US
+        ds.add_new(0x00189089, "FD", [0.25, -0.5, 0.75])                  # DiffusionGradientOrientation
+        ds.add_new(0x00280009, "AT", [0x00181063])                        # FrameIncrementPointer
+        ds.add_new(0x00281101, "US", [256, 0, 16])                        # Red palette descriptor
+        ds.add_new(0x00281201, "OW", self.LUT.astype(">u2").tobytes())    # Red palette data
+        item = Dataset()
+        item.LUTDescriptor = [256, 0, 16]
+        item.add_new(0x00283006, "OW", self.LUT.astype(">u2").tobytes())  # LUTData
+        ds.VOILUTSequence = [item]
+        ds.PixelData = px.astype(">u2").tobytes()
+        path = os.path.join(folder, "in", "be.dcm")
+        os.makedirs(os.path.dirname(path))
+        pydicom.dcmwrite(path, ds, enforce_file_format=True)
+        return path
+
+    def test_file_goes_through_load_scrub_and_save(self):
+        from monai_aegis.transforms.io import LoadDicomRaw, SaveDicom
+        from monai_aegis.transforms.metadata import ScrubDicomMetadatad
+
+        px = np.random.default_rng(0).integers(0, 4000, size=(2, 4, 8)).astype(np.uint16)
+        with tempfile.TemporaryDirectory() as folder:
+            src = self._write_big_endian_file(folder, px)
+            ds = pydicom.dcmread(src)
+            meta = {"filename_or_obj": src}
+            out = ScrubDicomMetadatad(keys=["image"], config={"pii_mapping": {}, "tokenization": {"salt": "s"}})(
+                {"image": LoadDicomRaw()(src, dataset=ds), "image_meta_dict": meta, "image_dicom_dataset": ds})
+            saved = SaveDicom(os.path.join(folder, "out"), os.path.join(folder, "in"))(out["image_scrubbed_ds"], src)
+            back = pydicom.dcmread(saved)
+
+        self.assertEqual(back.file_meta.TransferSyntaxUID, pydicom.uid.ExplicitVRLittleEndian)
+        np.testing.assert_array_equal(back.pixel_array, px)
+        self.assertEqual((back.SmallestImagePixelValue, back.LargestImagePixelValue), (3, 3999))
+        self.assertEqual(list(back.DiffusionGradientOrientation), [0.25, -0.5, 0.75])
+        self.assertEqual(back.FrameIncrementPointer, 0x00181063)
+        self.assertEqual(list(back.RedPaletteColorLookupTableDescriptor), [256, 0, 16])
+        np.testing.assert_array_equal(np.frombuffer(back.RedPaletteColorLookupTableData, "<u2"), self.LUT)
+        self.assertEqual(list(back.VOILUTSequence[0].LUTDescriptor), [256, 0, 16])
+        np.testing.assert_array_equal(np.frombuffer(back.VOILUTSequence[0].LUTData, "<u2"), self.LUT)
+
+    def _read_as_big_endian(self, ds):
+        ds.file_meta = FileMetaDataset()
+        ds.file_meta.TransferSyntaxUID = pydicom.uid.ExplicitVRBigEndian
+        ds.set_original_encoding(False, False)
+        return ds
+
+    def test_unknown_binary_value_fails_closed(self):
+        ds = self._read_as_big_endian(Dataset())
+        ds.add_new(0x00291010, "UN", b"\x00\x01\x02\x03")
+        with self.assertRaises(MetadataScrubError):
+            inject_pixel_data(ds, np.zeros((2, 2), dtype=np.uint16))
+
+    def test_little_endian_values_are_not_swapped(self):
+        ds = _ds()
+        ds.set_original_encoding(False, True)
+        ds.add_new(0x00281201, "OW", self.LUT.tobytes())
+        inject_pixel_data(ds, np.zeros((2, 2), dtype=np.uint16))
+        self.assertEqual(ds.RedPaletteColorLookupTableData, self.LUT.tobytes())
 
 
 class TestDimensions(unittest.TestCase):
