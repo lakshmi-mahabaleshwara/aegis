@@ -90,7 +90,10 @@ class TestInPlaceRedaction(unittest.TestCase):
         np.testing.assert_array_equal(mask_a, mask_b)
         self.assertEqual(a["image_redaction_stats"], b["image_redaction_stats"])
         self.assertGreater(int(mask_a.sum()), 0)
-        self.assertFalse(mask_b[:, ::2, 6, 8:12].any(), "pixels that were already 0 are not 'redacted'")
+        # One (H, W) mask for the whole volume: a pixel counts if redaction
+        # changed it on at least one frame.
+        self.assertEqual(mask_b.shape, (H, W))
+        self.assertFalse(mask_b[6, 8:12].any(), "pixels that were already 0 are not 'redacted'")
 
         # The copying path leaves its input alone; in place redacts the input's buffer.
         np.testing.assert_array_equal(copy_in, src)

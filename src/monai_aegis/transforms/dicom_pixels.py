@@ -15,12 +15,102 @@ so the dataset holds only its raw ``PixelData`` bytes and the volume has
 one owner, which can redact it in place. :func:`decoded_dtype` still says
 which dtype the pixels decode to, without decoding them all again.
 """
+from typing import Any, Dict, Optional, Sequence
+
 import numpy as np
 import pydicom
 import torch
 from pydicom import pixels as pydicom_pixels
 
-__all__ = ["as_pixel_tensor", "decoded_dtype", "forget_decoded_pixels", "take_pixels"]
+from monai_aegis.transforms.exceptions import PixelDataTooLargeError
+
+__all__ = [
+    "as_pixel_tensor", "check_pixel_size", "decoded_dtype", "decoded_size",
+    "forget_decoded_pixels", "pixel_size_limit", "take_pixels",
+]
+
+MB = 1024 * 1024
+PIXEL_LIMIT_KEY = "max_decoded_pixel_mb"
+
+
+def decoded_size(ds: pydicom.Dataset) -> int:
+    """Bytes ``ds.pixel_array`` would take, from the header alone (0 if it has no image).
+
+    Rows × Columns × SamplesPerPixel × NumberOfFrames × whole bytes per
+    sample, whatever the file's compression: a 54 MB JPEG cine loop that
+    decodes to 432 MB counts as 432 MB.
+    """
+    try:
+        rows, columns = int(ds.Rows), int(ds.Columns)
+        bits = int(ds.BitsAllocated)
+    except (AttributeError, TypeError, ValueError):
+        return 0
+    samples = _positive_int(getattr(ds, "SamplesPerPixel", 1))
+    frames = _positive_int(getattr(ds, "NumberOfFrames", 1))
+    return rows * columns * samples * frames * -(-bits // 8)
+
+
+def _positive_int(value: Any) -> int:
+    """*value* as an int, or 1 when it is missing, empty or not positive."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return 1
+    return number if number > 0 else 1
+
+
+def pixel_size_limit(config: Optional[Dict[str, Any]]) -> Optional[int]:
+    """``runtime.max_decoded_pixel_mb`` in bytes; ``None`` when unset or 0 (no limit).
+
+    Raises:
+        ValueError: If the value is not a non-negative number.
+    """
+    value = ((config or {}).get("runtime") or {}).get(PIXEL_LIMIT_KEY)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        raise ValueError(f"Config value must be a non-negative number: runtime.{PIXEL_LIMIT_KEY}")
+    return int(value * MB) or None
+
+
+def check_pixel_size(
+    datasets: Sequence[pydicom.Dataset],
+    limit: Optional[int],
+    uri: str,
+    transform: str,
+) -> None:
+    """Raise if the decoded pixel data of *datasets* together is above *limit* bytes.
+
+    Raises:
+        PixelDataTooLargeError: The message gives the size, the image
+            layout and the setting to raise.
+    """
+    if limit is None or not datasets:
+        return
+    size = sum(decoded_size(ds) for ds in datasets)
+    if size <= limit:
+        return
+    first = datasets[0]
+    frames = _positive_int(getattr(first, "NumberOfFrames", 1))
+    layout = (f"{getattr(first, 'Rows', '?')}x{getattr(first, 'Columns', '?')}"
+              f"x{_positive_int(getattr(first, 'SamplesPerPixel', 1))}, "
+              f"{getattr(first, 'BitsAllocated', '?')}-bit")
+    what = (f"{len(datasets):,} files of {layout}" if len(datasets) > 1
+            else f"{frames:,} frame{'s' if frames != 1 else ''} of {layout}")
+    raise PixelDataTooLargeError(
+        f"Decoded pixel data is {_megabytes(size)} ({what}), above "
+        f"runtime.{PIXEL_LIMIT_KEY} ({_megabytes(limit)}); not processed. "
+        f"Raise the limit to process it",
+        uri=uri,
+        transform=transform,
+    )
+
+
+def _megabytes(size: int) -> str:
+    """*size* bytes in MB: whole MB from 10 up, else up to two decimals (0.5 MB, not 0 MB)."""
+    value = size / MB
+    text = f"{value:,.0f}" if value >= 10 else f"{value:.2f}".rstrip("0").rstrip(".")
+    return f"{text} MB"
 
 
 def forget_decoded_pixels(ds: pydicom.Dataset) -> None:

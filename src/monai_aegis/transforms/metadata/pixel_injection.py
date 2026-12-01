@@ -28,11 +28,17 @@ shape raises :class:`MetadataScrubError`. ``NumberOfFrames`` is removed for
 single-frame layouts and written (as a string) for multi-frame ones.
 ``uint8`` maps to 8-bit storage, every other dtype to 16-bit (signed iff the
 dtype is a signed integer).
+
+*pixel_data* can also be a :class:`~monai_aegis.transforms.frame_stream.MultiFrameSource`
+(a cine loop streamed from its file): the same tags are set from its layout,
+dtype and value range, and ``PixelData`` is a stream of its redacted frames
+that ``pydicom.dcmwrite`` reads frame by frame.
 """
 import numpy as np
 import pydicom
 
 from monai_aegis.transforms.exceptions import MetadataScrubError
+from monai_aegis.transforms.frame_stream import MultiFrameSource
 from monai_aegis.transforms.metadata.constants import (
     ARRAY_TRANSFORM_NAME,
     BIT_DEPTH_16,
@@ -167,9 +173,36 @@ def _sync_dimensions(ds: pydicom.Dataset, pixels: np.ndarray) -> np.ndarray:
 
 def _sync_windowing(ds: pydicom.Dataset, pixels: np.ndarray) -> None:
     """Recompute WindowCenter / WindowWidth from the stored array's value range."""
-    p_min, p_max = float(pixels.min()), float(pixels.max())
+    _set_window(ds, float(pixels.min()), float(pixels.max()))
+
+
+def _set_window(ds: pydicom.Dataset, p_min: float, p_max: float) -> None:
+    """WindowCenter / WindowWidth covering the value range ``[p_min, p_max]``."""
+    p_min, p_max = float(p_min), float(p_max)
     ds.WindowCenter = str((p_max + p_min) / 2)
     ds.WindowWidth = str(p_max - p_min)
+
+
+def _inject_frames(ds: pydicom.Dataset, source: MultiFrameSource) -> None:
+    """:func:`inject_pixel_data` for a multi-frame file streamed from disk.
+
+    The same steps, on the same helpers: a zero-strided placeholder with the
+    volume's DICOM shape and stored dtype stands in for the array (no
+    memory), and the window comes from the redacted frames' value range,
+    found when they were redacted. ``PixelData`` (with the source file's VR)
+    is a stream of the redacted frames.
+    """
+    _set_transfer_syntax(ds)
+    layout = np.broadcast_to(np.zeros((), dtype=source.dtype.newbyteorder("<")), source.dicom_shape)
+    _sync_bit_depth(ds, layout)
+    _sync_dimensions(ds, layout)
+    ds.PhotometricInterpretation = (
+        PHOTOMETRIC_MONOCHROME2 if ds.SamplesPerPixel == SAMPLES_PER_PIXEL_MONO else PHOTOMETRIC_RGB
+    )
+    if _PIXEL_DATA_TAG in ds:
+        del ds[_PIXEL_DATA_TAG]
+    ds.add_new(_PIXEL_DATA_TAG, source.pixel_vr, source.open_stream())
+    _set_window(ds, *source.value_range)
 
 
 def inject_pixel_data(ds: pydicom.Dataset, pixel_data: np.ndarray) -> None:
@@ -183,6 +216,9 @@ def inject_pixel_data(ds: pydicom.Dataset, pixel_data: np.ndarray) -> None:
     Raises:
         MetadataScrubError: If the array shape is not one of the accepted layouts.
     """
+    if isinstance(pixel_data, MultiFrameSource):
+        _inject_frames(ds, pixel_data)
+        return
     _set_transfer_syntax(ds)
     # Row-major and little-endian, as the transfer syntax above says. An
     # array in big-endian order (pydicom decodes a Big Endian file to

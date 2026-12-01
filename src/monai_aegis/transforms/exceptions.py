@@ -9,6 +9,7 @@ Hierarchy::
 
     AegisTransformError          (base — catch-all for pipeline errors)
     ├── DicomLoadError           (corrupted / unreadable DICOM)
+    │   └── PixelDataTooLargeError (above runtime.max_decoded_pixel_mb)
     ├── ImageLoadError           (unreadable JPEG / PNG)
     ├── PixelRedactionError      (OCR / NER failure during redaction)
     ├── MetadataScrubError       (tag parsing / pixel injection failure)
@@ -39,6 +40,16 @@ class DicomLoadError(AegisTransformError):
 
     Common causes: corrupted file, missing pixel data, unsupported
     transfer syntax, file not found.
+    """
+    pass
+
+
+class PixelDataTooLargeError(DicomLoadError):
+    """Raised when a file's (or a series') decoded pixel data is above
+    ``runtime.max_decoded_pixel_mb``.
+
+    Checked from the header, before any pixels are decoded. The runners
+    send the input to review unprocessed, as for any load error.
     """
     pass
 

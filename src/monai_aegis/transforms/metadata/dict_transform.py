@@ -40,7 +40,8 @@ from monai.transforms import MapTransform
 
 from monai_aegis.transforms import context_keys as ckeys
 from monai_aegis.transforms.context_keys import ck
-from monai_aegis.transforms.dicom_pixels import decoded_dtype, forget_decoded_pixels
+from monai_aegis.transforms.dicom_pixels import as_pixel_tensor, decoded_dtype, forget_decoded_pixels
+from monai_aegis.transforms.frame_stream import MultiFrameSource
 from monai_aegis.transforms.exceptions import MetadataScrubError
 from monai_aegis.transforms.metadata.constants import (
     CHANNELS_MONO,
@@ -200,6 +201,10 @@ class ScrubDicomMetadatad(MapTransform):
                     d = self._scrub_series(d, key, datasets_list)
                     continue
 
+                if isinstance(d[key], MultiFrameSource):
+                    d = self._scrub_streamed(d, key, fpath)
+                    continue
+
                 d = self._scrub_single(d, key, fpath)
 
             except MetadataScrubError:
@@ -289,6 +294,38 @@ class ScrubDicomMetadatad(MapTransform):
             scrubbed_pix = np.transpose(scrubbed_pix, (2, 0, 1))
 
         d[key] = _wrap_like(d[key], scrubbed_pix)
+        return d
+
+    def _scrub_streamed(
+        self,
+        d: Dict[Hashable, Any],
+        key: Hashable,
+        fpath: str,
+    ) -> Dict[Hashable, Any]:
+        """Scrub a cine loop streamed from its file (``{key}`` a ``MultiFrameSource``).
+
+        ``{key}_scrubbed_ds`` + ``{key}_tag_actions`` out, as in single-file
+        mode; the scrubbed dataset's Pixel Data is a stream of the redacted
+        frames, read from the file as it is saved. ``{key}`` stays the
+        (redacted) source.
+        """
+        source = d[key]
+        if source.value_range is None or source.value_range[1] <= NORMALIZED_MAX:
+            # Not redacted by RedactPixelPHId (no value range: a pipeline
+            # without it), or a (nearly blank) volume _rescale_if_normalized
+            # rescales as a whole: load it whole and take the in-memory path.
+            from monai_aegis.transforms.io import read_dicom
+            d[ck(key, ckeys.DICOM_DATASET)] = read_dicom(source.uri, source.fs)
+            d[key] = MetaTensor(as_pixel_tensor(source.to_array()), meta=source.meta)
+            return self._scrub_single(d, key, fpath)
+
+        scrubbed_ds, tag_actions = self.transform.scrub(
+            uri=fpath,
+            pixel_data=source,
+            dataset=d.get(ck(key, ckeys.DICOM_DATASET)),
+        )
+        d[ck(key, ckeys.SCRUBBED_DS)] = scrubbed_ds
+        d[ck(key, ckeys.TAG_ACTIONS)] = tag_actions
         return d
 
     # ------------------------------------------------------------------

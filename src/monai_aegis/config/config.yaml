@@ -8,6 +8,15 @@ paths:
 
 runtime:
   dataloader_num_workers: 0
+  # DICOM inputs whose pixel data decodes to more than this many MB are sent
+  # to the not-processed folder unprocessed ("NOT PROCESSED (TOO LARGE)").
+  # Measured from the header before decoding, whatever the compression: a
+  # single file, or a whole series (held in memory at once). 0 = no limit.
+  max_decoded_pixel_mb: 4096
+  # Read, redact and write multi-frame DICOMs (cine loops) one frame at a
+  # time, so memory stays about one frame whatever their length. The files
+  # written are the same as with false, which loads each one whole.
+  stream_multiframe: true
 
 reporting:
   # When true (default), Aegis writes its own "ground truth" of what it

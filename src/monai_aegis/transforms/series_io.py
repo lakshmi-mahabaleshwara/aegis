@@ -26,10 +26,15 @@ from monai.data import MetaTensor
 from monai.transforms import MapTransform, ThreadUnsafe, Transform
 from monai.utils.enums import TransformBackends
 
-from monai_aegis.transforms.exceptions import SeriesLoadError, SeriesSaveError
+from monai_aegis.transforms.exceptions import PixelDataTooLargeError, SeriesLoadError, SeriesSaveError
 from monai_aegis.transforms import context_keys as ckeys
 from monai_aegis.transforms.context_keys import ck
-from monai_aegis.transforms.dicom_pixels import as_pixel_tensor, take_pixels
+from monai_aegis.transforms.dicom_pixels import (
+    as_pixel_tensor,
+    check_pixel_size,
+    pixel_size_limit,
+    take_pixels,
+)
 from monai_aegis.transforms.io import read_dicom
 
 __all__ = ["LoadDicomSeries", "LoadDicomSeriesd", "SaveDicomSeries", "SaveDicomSeriesd"]
@@ -254,6 +259,8 @@ class LoadDicomSeriesd(MapTransform):
         self.transform = LoadDicomSeries()
         self.fs = fs
         self.input_dir = input_dir
+        # runtime.max_decoded_pixel_mb; None (no limit) when not configured.
+        self.max_pixel_bytes = pixel_size_limit(config)
         from monai_aegis.transforms.utility import AegisIdentityManager
         self.identity_manager = AegisIdentityManager.from_config(config)
 
@@ -286,6 +293,9 @@ class LoadDicomSeriesd(MapTransform):
                 datasets: List[pydicom.Dataset] = []
                 for fp in uris:
                     datasets.append(read_dicom(fp, self.fs))
+                # The stacked volume holds every slice: check the total, from
+                # the headers, before any pixels are decoded.
+                check_pixel_size(datasets, self.max_pixel_bytes, uris[0], "LoadDicomSeriesd")
                 d[ck(key, ckeys.DICOM_DATASETS)] = datasets
 
                 meta_tensor = self.transform(uris, datasets=datasets, fs=self.fs)
@@ -302,7 +312,7 @@ class LoadDicomSeriesd(MapTransform):
 
                 d[ck(key, ckeys.TARGET_TOKEN)] = target_token
                 
-            except SeriesLoadError:
+            except (SeriesLoadError, PixelDataTooLargeError):
                 raise
             except Exception as e:
                 raise SeriesLoadError(

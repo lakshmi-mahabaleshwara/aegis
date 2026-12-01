@@ -32,7 +32,13 @@ from monai_aegis.transforms.exceptions import (
 )
 from monai_aegis.transforms import context_keys as ckeys
 from monai_aegis.transforms.context_keys import ck
-from monai_aegis.transforms.dicom_pixels import as_pixel_tensor, take_pixels
+from monai_aegis.transforms.dicom_pixels import (
+    as_pixel_tensor,
+    check_pixel_size,
+    pixel_size_limit,
+    take_pixels,
+)
+from monai_aegis.transforms.frame_stream import FrameStream, MultiFrameSource, read_multiframe_header
 
 __all__ = [
     "LoadDicomRaw", "LoadDicomRawd", "SaveDicom", "SaveDicomd",
@@ -226,6 +232,12 @@ class LoadDicomRawd(MapTransform):
         self.transform = LoadDicomRaw()
         self.fs = fs
         self.input_dir = input_dir
+        # runtime.max_decoded_pixel_mb; None (no limit) without a config.
+        self.max_pixel_bytes = pixel_size_limit(config)
+        # runtime.stream_multiframe: read cine loops a frame at a time
+        # (see frame_stream); off without a config that turns it on.
+        from monai_aegis.config.config_loader import as_bool
+        self.stream_multiframe = as_bool(((config or {}).get('runtime') or {}).get('stream_multiframe'))
         from monai_aegis.transforms.utility import AegisIdentityManager
         self.identity_manager = AegisIdentityManager.from_config(config) if config else None
 
@@ -252,6 +264,9 @@ class LoadDicomRawd(MapTransform):
         for key in self.key_iterator(d):
             uri = str(d[key])
             try:
+                if self.stream_multiframe and self._load_streamed(d, key, uri):
+                    continue
+
                 ds = None
                 
                 # Content-driven: try DICOM load first (handles extensionless files)
@@ -261,6 +276,8 @@ class LoadDicomRawd(MapTransform):
                     ds = None  # Not a DICOM — fall through to image loading
 
                 if ds is not None:
+                    # From the header, before any pixels are decoded.
+                    check_pixel_size([ds], self.max_pixel_bytes, uri, "LoadDicomRawd")
                     d[ck(key, ckeys.DICOM_DATASET)] = ds
 
                 from monai_aegis.transforms.utility import resolve_target_token
@@ -292,6 +309,38 @@ class LoadDicomRawd(MapTransform):
                     transform="LoadDicomRawd",
                 ) from e
         return d
+
+    def _load_streamed(self, d: Dict[Hashable, Any], key: Hashable, uri: str) -> bool:
+        """Put *uri* in *d* as a :class:`MultiFrameSource`, if it is a cine loop that can be streamed.
+
+        Writes the same keys as a whole load, with the source in place of
+        the volume tensor. Returns False (nothing written) for any other
+        file, which is then loaded whole.
+
+        Raises:
+            PixelDataTooLargeError: Above ``runtime.max_decoded_pixel_mb``.
+        """
+        header = read_multiframe_header(uri, self.fs)
+        if header is None:
+            return False
+        ds, pixel_vr = header
+        check_pixel_size([ds], self.max_pixel_bytes, uri, "LoadDicomRawd")
+        source = MultiFrameSource.open(uri, self.fs, ds, pixel_vr)
+        if source is None:
+            return False
+
+        from monai_aegis.transforms.utility import resolve_target_token
+        target_token = resolve_target_token(
+            uri=uri,
+            identity_manager=self.identity_manager,
+            input_dir=self.input_dir,
+            fs=self.fs,
+        )
+        d[ck(key, ckeys.DICOM_DATASET)] = ds
+        d[key] = source
+        d[ck(key, ckeys.TARGET_TOKEN)] = target_token
+        d[ck(key, ckeys.META_DICT)] = source.meta
+        return True
 
 
 # ---------------------------------------------------------------------------
@@ -345,6 +394,12 @@ class SaveDicom(Transform):
             is_cloud=self.fs is not None and self.fs.protocol != 'file'
         )
 
+        pixel_stream = dataset.get('PixelData', None)
+        if isinstance(pixel_stream, FrameStream):
+            self._write_streamed(dataset, out_path, pixel_stream)
+            logger.info(f"Saved scrubbed DICOM to {out_path}")
+            return out_path
+
         # dcmwrite, not save_as: save_as refuses to write a Big Endian file in
         # the Little Endian syntax the scrub gives it; dcmwrite re-encodes it.
         try:
@@ -363,6 +418,48 @@ class SaveDicom(Transform):
             ) from e
         logger.info(f"Saved scrubbed DICOM to {out_path}")
         return out_path
+
+    def _write_streamed(self, dataset: pydicom.Dataset, out_path: str, stream: FrameStream) -> None:
+        """Write a dataset whose Pixel Data is a cine loop streamed from its file.
+
+        Frames are decoded while the file is written, so a frame that fails
+        to decode fails the write part way: the partial file is removed.
+        The source file is released either way.
+
+        Raises:
+            DicomSaveError: If the file cannot be written.
+        """
+        opened = False
+        try:
+            if self.fs is not None:
+                self.fs.makedirs(self.fs.dirname(out_path))
+                with self.fs.open_write(out_path) as f:
+                    opened = True
+                    pydicom.dcmwrite(f, dataset)
+            else:
+                os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                with open(out_path, "wb") as f:
+                    opened = True
+                    pydicom.dcmwrite(f, dataset)
+        except Exception as e:
+            if opened:
+                self._remove_partial(out_path)
+            raise DicomSaveError(
+                f"Failed to save scrubbed DICOM: {e}",
+                uri=out_path,
+                transform="SaveDicom",
+            ) from e
+        finally:
+            stream.release()
+
+    def _remove_partial(self, out_path: str) -> None:
+        try:
+            if self.fs is not None:
+                self.fs.remove(out_path)
+            elif os.path.exists(out_path):
+                os.remove(out_path)
+        except Exception:
+            logger.warning("Could not remove the partial output %s", out_path, exc_info=True)
 
 
 class SaveDicomd(MapTransform, ThreadUnsafe):

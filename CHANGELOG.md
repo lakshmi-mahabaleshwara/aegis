@@ -9,7 +9,44 @@ that affect output are called out explicitly under **Changed**.
 
 ## [Unreleased]
 
+### Added
+- **Cine loops are processed a frame at a time** (`runtime.stream_multiframe`,
+  on in the packaged config). A multi-frame DICOM used to be decoded whole,
+  so memory grew with the loop's length: a 2.6 GB loop (1,800 frames of
+  600x800 RGB) peaked at 7.8 GB, 4.7 GB above a 10-frame loop. Now the
+  loader reads only the header, OCR decodes only the keyframes, one pass
+  over the frames finds the value range the header needs, and the output is
+  written while each frame is decoded and redacted in turn: the same loop
+  peaks at 3.2 GB, 0.2 GB above the 10-frame one, and longer loops stay
+  there (the rest is the OCR and NER models). The files written are byte for byte the
+  same (checked on uncompressed, Big Endian, implicit VR, RLE and JPEG
+  loops, 8/12/16-bit, signed, RGB, YBR and planar colour, ultrasound
+  regions, odd lengths, and elements after the pixel data). A file it
+  cannot reproduce exactly (other dtypes or layouts, a deflated file, a
+  nearly blank loop the scrub rescales) is loaded whole as before; so is
+  every file when the setting is off or absent, or for a `LoadDicomRawd`
+  built without a config. A frame that fails to decode while the output is
+  written removes the partial file. The in-memory result's `image` for a
+  streamed file is a `MultiFrameSource` (with `shape` and `meta`;
+  `np.asarray` of it gives the redacted volume) instead of a tensor.
+- **`runtime.max_decoded_pixel_mb`** (4096 in the packaged config; absent
+  or 0 = no limit): a DICOM file, or a whole series, whose pixel data
+  decodes to more than this is sent to the not-processed folder without
+  being decoded, logged once as `NOT PROCESSED (TOO LARGE)` with its size
+  and the setting, and counted as not processed rather than as an error.
+  The size comes from the header, so a 54 MB JPEG loop that decodes to
+  432 MB counts as 432 MB.
+
 ### Fixed
+- **Multi-frame files that shared a series were never de-identified.** In
+  series mode, two cine loops with the same Series UID and image size, or
+  a cine loop beside still images of the same size, were grouped into one
+  series: the volume could not be built or redacted, and every file of the
+  series went to the not-processed folder. Each multi-frame file is now
+  processed as a single file, and the other files of its series form the
+  series as before. The outputs stay linked: UIDs are remapped from the
+  salt and the original UID, so the clips and stills keep one new Series
+  UID and Study UID. Series of single-frame files are planned as before.
 - **Series mode hung with `dataloader_num_workers` above 0.** pydicom
   keeps the file object a dataset was read from, and every DICOM is read
   through fsspec, whose local file object is closed after the read and
@@ -120,6 +157,13 @@ that affect output are called out explicitly under **Changed**.
   `api.deidentify`, and MCP batch jobs.
 
 ### Changed
+- **The redaction mask of a volume is one `(H, W)` frame**
+  (`image_redaction_mask` for multi-frame files and series): 1 where
+  redaction changed the pixel on at least one frame. It used to have the
+  volume's full `(C, D, H, W)` shape, one byte per sample per frame (as
+  large as an 8-bit cine loop itself), while every frame is redacted in the
+  same place. Code reading it per frame must drop the frame axis. Nothing in
+  the package reads it; output files and reports are unchanged.
 - **DICOM single-file mode now follows `runtime.dataloader_num_workers`**,
   as series mode and both image modes already did; it used to run in
   process whatever the setting. The default stays 0. Each worker loads its

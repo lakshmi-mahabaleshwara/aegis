@@ -17,6 +17,7 @@ from monai_aegis.config.config_loader import load_config
 from monai_aegis.config.storage import AegisFileSystem
 from monai_aegis.transforms import context_keys as ckeys
 from monai_aegis.transforms.context_keys import ck
+from monai_aegis.transforms.exceptions import PixelDataTooLargeError
 from monai_aegis.transforms.discovery import (
     discover_dicoms,
     group_into_series,
@@ -26,6 +27,12 @@ from monai_aegis.transforms.discovery import (
 from monai_aegis.transforms.pipeline import build_pipeline, build_series_pipeline
 
 logger = logging.getLogger(__name__)
+
+# Why an input was not processed, as logged and as the review copy's reason.
+REASON_ERROR = "NOT PROCESSED (ERROR)"
+REASON_TOO_LARGE = "NOT PROCESSED (TOO LARGE)"
+# ``error_reason`` of a result rejected by runtime.max_decoded_pixel_mb.
+ERROR_REASON_TOO_LARGE = "too_large"
 
 # The config shipped with the package — resolved from this file's location so
 # the default works regardless of the working directory or install layout.
@@ -83,6 +90,13 @@ class SafeTransformPipeline:
         try:
             return self.pipeline(data)
         except Exception as exc:
+            too_large = _find_cause(exc, PixelDataTooLargeError)
+            if too_large is not None:
+                # A configured limit, not a failure: one line, no traceback.
+                logger.warning("%s", too_large)
+                data["error"] = str(too_large)
+                data["error_reason"] = ERROR_REASON_TOO_LARGE
+                return data
             logger.error(
                 "Error in transform pipeline: %s",
                 getattr(exc, "filepath", data.get("image")),
@@ -91,6 +105,17 @@ class SafeTransformPipeline:
             data["error"] = str(exc)
             data["error_trace"] = traceback.format_exc()
             return data
+
+
+def _find_cause(exc: BaseException, wanted: type) -> BaseException | None:
+    """*exc*, or the exception it was raised from, that is a *wanted* (MONAI wraps transform errors)."""
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, wanted):
+            return exc
+        seen.add(id(exc))
+        exc = exc.__cause__ or exc.__context__
+    return None
 
 
 def _build_runner_paths(config_path: str, folder_key: str) -> tuple[dict[str, Any], AegisFileSystem, RunnerPaths]:
@@ -211,8 +236,14 @@ def _handle_low_confidence_series(
 def _handle_error_result(data_dict: dict[str, Any], paths: RunnerPaths, summary: RunSummary, reason: str) -> bool:
     if "error" not in data_dict:
         return False
-    summary.errors += 1
     image_value = data_dict.get("image", [])
+    if data_dict.get("error_reason") == ERROR_REASON_TOO_LARGE:
+        # Above runtime.max_decoded_pixel_mb: sent to review unprocessed,
+        # counted as not processed rather than as an error.
+        reason = reason.replace(REASON_ERROR, REASON_TOO_LARGE)
+        summary.not_processed += len(image_value) if isinstance(image_value, list) else 1
+    else:
+        summary.errors += 1
     if isinstance(image_value, list):
         _quarantine_many(image_value, paths, reason)
     else:
@@ -291,11 +322,67 @@ def run_single(config_path: str) -> None:
     with reporting.GroundTruthAccumulator(config, output_dir=paths.output_dir) as report:
         for data_dict in _run_dataloader(data_list, pipeline, num_workers=paths.dataloader_num_workers):
             report.collect(data_dict)
-            if _handle_error_result(data_dict, paths, summary, "NOT PROCESSED (ERROR)"):
+            if _handle_error_result(data_dict, paths, summary, REASON_ERROR):
                 continue
             _handle_single_result(data_dict, paths, summary, count_as_processed="processed")
 
     _log_single_summary(summary)
+
+
+def _frame_count(slice_info: Any) -> int:
+    """Frames in a discovered file: its NumberOfFrames, or 1 when absent or unreadable."""
+    try:
+        return max(int(slice_info.number_of_frames), 1)
+    except (TypeError, ValueError):
+        return 1
+
+
+def _plan_series_items(
+    series_groups: dict[tuple[str, str], list[Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split discovered series into ``(singletons_data, series_data)`` work items.
+
+    Each series is split by geometry (:func:`validate_series`) and sorted.
+    A multi-frame file (a cine loop) is a volume of its own, so it is
+    always processed as a single file: stacked with other files of its
+    series, the volume could not be redacted and the whole series went to
+    review. The other files form the series as before, or a single file
+    when only one is left.
+    """
+    singletons_data: list[dict[str, Any]] = []
+    series_data: list[dict[str, Any]] = []
+
+    for (study_uid, series_uid), series_slices in series_groups.items():
+        sub_series_list = validate_series(series_slices)
+        for sub_idx, sub_series in enumerate(sub_series_list):
+            sorted_series = sort_slices(sub_series)
+
+            label = series_uid
+            if len(sub_series_list) > 1:
+                label += f" (sub-{sub_idx})"
+
+            for s in sorted_series:
+                if _frame_count(s) > 1:
+                    singletons_data.append(
+                        {"image": s.uri, "label": label, "filename": os.path.basename(s.uri)}
+                    )
+            uris = [s.uri for s in sorted_series if _frame_count(s) == 1]
+
+            if len(uris) == 1:
+                singletons_data.append(
+                    {"image": uris[0], "label": label, "filename": os.path.basename(uris[0])}
+                )
+            elif uris:
+                series_data.append(
+                    {
+                        "image": uris,
+                        "label": label,
+                        "num_slices": len(uris),
+                        "study_uid": study_uid[:8],
+                    }
+                )
+
+    return singletons_data, series_data
 
 
 def run_series(config_path: str) -> None:
@@ -323,32 +410,7 @@ def run_series(config_path: str) -> None:
         input_dir=paths.pipeline_input_dir,
     )
 
-    singletons_data = []
-    series_data = []
-
-    for (study_uid, series_uid), series_slices in series_groups.items():
-        sub_series_list = validate_series(series_slices)
-        for sub_idx, sub_series in enumerate(sub_series_list):
-            sorted_series = sort_slices(sub_series)
-            uris = [s.uri for s in sorted_series]
-
-            label = series_uid
-            if len(sub_series_list) > 1:
-                label += f" (sub-{sub_idx})"
-
-            if len(uris) == 1:
-                singletons_data.append(
-                    {"image": uris[0], "label": label, "filename": os.path.basename(uris[0])}
-                )
-            else:
-                series_data.append(
-                    {
-                        "image": uris,
-                        "label": label,
-                        "num_slices": len(uris),
-                        "study_uid": study_uid[:8],
-                    }
-                )
+    singletons_data, series_data = _plan_series_items(series_groups)
 
     summary = RunSummary()
 
@@ -361,7 +423,7 @@ def run_series(config_path: str) -> None:
                 num_workers=paths.dataloader_num_workers,
             ):
                 report.collect(data_dict)
-                if _handle_error_result(data_dict, paths, summary, "NOT PROCESSED (ERROR)"):
+                if _handle_error_result(data_dict, paths, summary, REASON_ERROR):
                     continue
                 _handle_single_result(data_dict, paths, summary, count_as_processed="slices")
 
@@ -373,7 +435,7 @@ def run_series(config_path: str) -> None:
             ):
                 report.collect(data_dict)
                 label = data_dict.get("label", "unknown")
-                if _handle_error_result(data_dict, paths, summary, f"NOT PROCESSED (ERROR): Series {label}"):
+                if _handle_error_result(data_dict, paths, summary, f"{REASON_ERROR}: Series {label}"):
                     continue
                 if _handle_low_confidence_series(data_dict, paths, summary, label):
                     continue

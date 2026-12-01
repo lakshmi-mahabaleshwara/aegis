@@ -24,6 +24,7 @@ from monai.data import MetaTensor
 from monai.utils.enums import TransformBackends
 
 from monai_aegis.transforms.exceptions import PixelRedactionError
+from monai_aegis.transforms.frame_stream import MultiFrameSource
 from monai_aegis.transforms import context_keys as ckeys
 from monai_aegis.transforms.context_keys import ck
 
@@ -793,7 +794,23 @@ class RedactPixelPHI(Transform):
                 f"got shape {tuple(volume.shape)}",
                 transform="RedactPixelPHI",
             )
-        C, D, H, W = volume.shape
+        # The keyframes are read as (T, C, H, W) frames: a transposed view, no copy.
+        return self.detect_frames(np.transpose(volume, (1, 0, 2, 3)), scope=scope)
+
+    def detect_frames(
+        self,
+        frames: Any,
+        scope: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, Dict[str, Any]]:
+        """:meth:`detect_volume` for frames indexed first: ``(T, C, H, W)``.
+
+        *frames* is an array, or any object with that ``shape`` whose
+        ``frames[i]`` is frame ``i`` as ``(C, H, W)``: a multi-frame file
+        streamed from disk decodes only the keyframes that way. If it has a
+        ``prefetch(indices)`` method, it is given the keyframe indices
+        (in the order they are read) before the first one is read.
+        """
+        D = frames.shape[0]
 
         series_cfg = self.config.get('series', {})
         sampling = series_cfg.get('keyframe_sampling', {})
@@ -822,10 +839,10 @@ class RedactPixelPHI(Transform):
             floor=floor,
             ceiling=ceiling,
         )
-        # build_union_mask reads (T, C, H, W) frames: a transposed view, no copy.
-        union_mask, kf_stats = build_union_mask(
-            np.transpose(volume, (1, 0, 2, 3)), indices, ocr_fn
-        )
+        prefetch = getattr(frames, 'prefetch', None)
+        if prefetch is not None:
+            prefetch(indices)
+        union_mask, kf_stats = build_union_mask(frames, indices, ocr_fn)
 
         acc = per_keyframe_stats
         phi_pixels = int(union_mask.sum())
@@ -914,7 +931,9 @@ class RedactPixelPHId(MapTransform):
             - ``{key}`` — redacted MetaTensor with updated pixels.
             - ``{key}_redaction_stats`` — dict of detection/redaction counts.
             - ``{key}_redaction_mask`` — binary ``uint8`` array ``(H, W)``
-              where ``1`` = pixel was redacted.
+              where ``1`` = pixel was redacted (for a ``(C, D, H, W)``
+              volume: changed on at least one frame; every frame is
+              redacted in the same place).
 
         Args:
             data: Pipeline data dictionary containing MetaTensors.
@@ -936,6 +955,17 @@ class RedactPixelPHId(MapTransform):
             try:
                 input_tensor = d[key]
 
+                if isinstance(input_tensor, MultiFrameSource):
+                    # A cine loop streamed from its file: never loaded whole.
+                    us_phi_mask = self._us_phi_mask(d, key)
+                    source, stats, redaction_mask = self._redact_streamed(input_tensor, us_phi_mask)
+                    if us_phi_mask is not None:
+                        stats['us_region_mask_applied'] = True
+                    d[ck(key, ckeys.REDACTION_STATS)] = stats
+                    d[ck(key, ckeys.REDACTION_MASK)] = redaction_mask
+                    d[key] = source
+                    continue
+
                 # Safety lock: warn if prior spatial transforms detected
                 if isinstance(input_tensor, MetaTensor):
                     applied_ops = input_tensor.applied_operations if hasattr(input_tensor, 'applied_operations') else []
@@ -952,12 +982,7 @@ class RedactPixelPHId(MapTransform):
                     pixel_array = np.array(input_tensor)
 
                 # --- US Region Mask: scope OCR to PHI zones only ---
-                us_phi_mask = d.get(ck(key, ckeys.US_PHI_MASK))
-                if us_phi_mask is not None:
-                    logger.info(
-                        "US PHI mask applied: OCR scoped to %d%% of frame",
-                        int(100 * us_phi_mask.sum() / us_phi_mask.size),
-                    )
+                us_phi_mask = self._us_phi_mask(d, key)
 
                 # OCR + redaction; stats returned as a value — never read
                 # from instance state.
@@ -989,6 +1014,57 @@ class RedactPixelPHId(MapTransform):
                 ) from e
 
         return d
+
+    @staticmethod
+    def _us_phi_mask(d: Mapping[Hashable, Any], key: Hashable) -> Optional[np.ndarray]:
+        """The ultrasound PHI-zone mask ``RedactByUSRegionsd`` stored for *key*, if any."""
+        us_phi_mask = d.get(ck(key, ckeys.US_PHI_MASK))
+        if us_phi_mask is not None:
+            logger.info(
+                "US PHI mask applied: OCR scoped to %d%% of frame",
+                int(100 * us_phi_mask.sum() / us_phi_mask.size),
+            )
+        return us_phi_mask
+
+    def _redact_streamed(
+        self,
+        source: MultiFrameSource,
+        us_phi_mask: Optional[np.ndarray],
+    ) -> Tuple[MultiFrameSource, Dict[str, Any], np.ndarray]:
+        """Redact a cine loop streamed from its file: ``(redacted source, stats, redaction_mask)``.
+
+        The same stats and mask as :meth:`_redact_volume_in_place`, and the
+        frames it reads are those pixels: OCR decodes only the keyframes,
+        then every frame is decoded once (one at a time) to find the pixels
+        zeroing changes and the redacted frames' value range, which the
+        header scrub needs before any pixel is written. The frames
+        themselves are redacted as they are written.
+
+        Raises:
+            PixelRedactionError: If the file has fewer frames than it states.
+        """
+        with source.keyframes() as frames:
+            union_mask, stats = self.transform.detect_frames(frames, scope=us_phi_mask)
+        region = union_mask if us_phi_mask is None else union_mask & us_phi_mask
+
+        changed = np.zeros((source.rows, source.columns), dtype=bool)
+        low = high = None
+        count = 0
+        for frame in source.iter_frames():
+            changed |= (frame != 0) if frame.ndim == 2 else np.any(frame != 0, axis=-1)
+            frame[region] = 0
+            frame_low, frame_high = frame.min().item(), frame.max().item()
+            low = frame_low if low is None else min(low, frame_low)
+            high = frame_high if high is None else max(high, frame_high)
+            count += 1
+        if count != source.frames:
+            raise PixelRedactionError(
+                f"The file has {count} frames, not {source.frames}",
+                uri=source.uri,
+                transform="RedactPixelPHId",
+            )
+        changed &= region
+        return source.with_redaction(region, (low, high)), stats, changed.view(np.uint8)
 
     def _redact_copy(
         self,
@@ -1026,12 +1102,14 @@ class RedactPixelPHId(MapTransform):
                 # frames: no full-size temporary, unlike fancy indexing.
                 np.copyto(redacted, original_pixels, where=~us_phi_mask)
 
-        # Binary redaction mask matched to spatial_shape, from the
-        # difference between original and redacted
+        # Binary (H, W) redaction mask, from the difference between original
+        # and redacted: a pixel counts if any channel (of any frame) changed.
         if original_pixels.ndim == 3:
             diff = np.any(original_pixels != redacted, axis=0)
         else:
-            diff = original_pixels != redacted
+            diff = np.zeros(original_pixels.shape[2:], dtype=bool)
+            for frame in range(original_pixels.shape[1]):
+                diff |= np.any(original_pixels[:, frame] != redacted[:, frame], axis=0)
         return redacted, stats, diff.view(np.uint8)    # 0/1, without another copy
 
     def _redact_volume_in_place(
@@ -1050,7 +1128,12 @@ class RedactPixelPHId(MapTransform):
         # _redact_copy restores the original pixels outside the PHI zones,
         # so only the part of the mask inside them changes anything.
         region = union_mask if us_phi_mask is None else union_mask & us_phi_mask
-        changed = np.zeros(volume.shape, dtype=bool)
-        np.not_equal(volume, 0, out=changed, where=region)  # the pixels zeroing will change
+        # The pixels zeroing will change: in the region, and not already 0
+        # on every channel of every frame. One frame at a time, so the mask
+        # is (H, W) with no full-volume temporary.
+        changed = np.zeros(volume.shape[2:], dtype=bool)
+        for frame in range(volume.shape[1]):
+            changed |= np.any(volume[:, frame] != 0, axis=0)
+        changed &= region
         np.copyto(volume, 0, where=region)
         return volume, stats, changed.view(np.uint8)
