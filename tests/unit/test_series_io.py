@@ -128,6 +128,31 @@ class TestLoadDicomSeriesd(unittest.TestCase):
             self.assertEqual(len(data['image_dicom_datasets']), 2)
             self.assertIn('image_meta_dict', data)
 
+    def test_result_survives_a_worker_hand_off(self):
+        # A DataLoader worker pickles its result for the main process; a
+        # dataset still holding the closed file it was read from could not
+        # be pickled, and the main process waited for it forever.
+        # (The worker's own pickler: plain pickle cannot load a uint16 tensor.)
+        import pickle
+        import torch.multiprocessing  # noqa: F401  registers the workers' tensor reductions
+        from multiprocessing.reduction import ForkingPickler
+        from monai_aegis.config.storage import AegisFileSystem
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            paths = []
+            for i in range(2):
+                fp = os.path.join(tmpdir, f'slice_{i}.dcm')
+                _save_dcm(_make_dcm_dataset(instance_num=i + 1), fp)
+                paths.append(fp)
+
+            loader = LoadDicomSeriesd(keys=['image'], config={}, fs=AegisFileSystem())
+            data = loader({'image': paths})
+
+            self.assertTrue(all(ds.buffer is None for ds in data['image_dicom_datasets']))
+            back = pickle.loads(ForkingPickler.dumps(data))
+            for orig, copy in zip(data['image_dicom_datasets'], back['image_dicom_datasets']):
+                self.assertEqual(copy.PixelData, orig.PixelData)
+
     def test_target_token_uses_top_level_relative_folder_for_series(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             input_dir = os.path.join(tmpdir, 'input')

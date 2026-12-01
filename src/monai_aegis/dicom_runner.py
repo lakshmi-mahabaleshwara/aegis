@@ -289,7 +289,7 @@ def run_single(config_path: str) -> None:
 
     # Reports stream to disk per file, so a crash keeps every completed row.
     with reporting.GroundTruthAccumulator(config, output_dir=paths.output_dir) as report:
-        for data_dict in _run_dataloader(data_list, pipeline, num_workers=0):
+        for data_dict in _run_dataloader(data_list, pipeline, num_workers=paths.dataloader_num_workers):
             report.collect(data_dict)
             if _handle_error_result(data_dict, paths, summary, "NOT PROCESSED (ERROR)"):
                 continue

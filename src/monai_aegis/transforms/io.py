@@ -37,6 +37,7 @@ from monai_aegis.transforms.dicom_pixels import as_pixel_tensor, take_pixels
 __all__ = [
     "LoadDicomRaw", "LoadDicomRawd", "SaveDicom", "SaveDicomd",
     "LoadImage", "LoadImaged", "SaveImage", "SaveImaged",
+    "read_dicom",
 ]
 
 logger = logging.getLogger(__name__)
@@ -45,6 +46,35 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Load Transforms (Thread-safe)
 # ---------------------------------------------------------------------------
+
+def read_dicom(uri: str, fs: Optional['AegisFileSystem'] = None) -> pydicom.FileDataset:
+    """Read a whole DICOM file, through *fs* when one is given.
+
+    pydicom keeps any file object other than ``open()``'s in ``ds.buffer``,
+    for deferred reads, which Aegis never uses. Through fsspec that object
+    is closed once read, and it had two effects:
+
+    * a local file cannot be pickled, so a DataLoader worker could not hand
+      the dataset back and the main process waited for it forever;
+    * a cloud file (S3, GCS, Azure) pickles by reopening itself, so every
+      copy of the dataset opened the remote object again and left it open.
+
+    Clearing it leaves the dataset as one read from a path would be.
+
+    Args:
+        uri: Path or URI of the file.
+        fs: Filesystem to read through; ``None`` reads *uri* as a local path.
+
+    Returns:
+        The dataset, pixel data included.
+    """
+    if fs is None:
+        return pydicom.dcmread(uri)
+    with fs.open_read(uri) as f:
+        ds = pydicom.dcmread(f)
+    ds.buffer = None
+    return ds
+
 
 def _to_channel_first(pixel_array: np.ndarray, ds: pydicom.Dataset, uri: str) -> np.ndarray:
     """Convert pydicom's ``pixel_array`` layout to channel-first.
@@ -140,9 +170,7 @@ class LoadDicomRaw(Transform):
             ds = dataset
         else:
             try:
-                _fs = fs if fs is not None else AegisFileSystem()
-                with _fs.open_read(uri) as f:
-                    ds = pydicom.dcmread(f)
+                ds = read_dicom(uri, fs if fs is not None else AegisFileSystem())
             except Exception:
                 ds = None
 
@@ -228,11 +256,7 @@ class LoadDicomRawd(MapTransform):
                 
                 # Content-driven: try DICOM load first (handles extensionless files)
                 try:
-                    if self.fs is not None:
-                        with self.fs.open_read(uri) as f:
-                            ds = pydicom.dcmread(f)
-                    else:
-                        ds = pydicom.dcmread(uri)
+                    ds = read_dicom(uri, self.fs)
                 except Exception:
                     ds = None  # Not a DICOM — fall through to image loading
 

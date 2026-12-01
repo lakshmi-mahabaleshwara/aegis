@@ -30,6 +30,7 @@ from monai_aegis.transforms.exceptions import SeriesLoadError, SeriesSaveError
 from monai_aegis.transforms import context_keys as ckeys
 from monai_aegis.transforms.context_keys import ck
 from monai_aegis.transforms.dicom_pixels import as_pixel_tensor, take_pixels
+from monai_aegis.transforms.io import read_dicom
 
 __all__ = ["LoadDicomSeries", "LoadDicomSeriesd", "SaveDicomSeries", "SaveDicomSeriesd"]
 
@@ -91,11 +92,7 @@ class LoadDicomSeries(Transform):
             datasets = []
             for fp in uris:
                 try:
-                    if fs is not None:
-                        with fs.open_read(fp) as f:
-                            datasets.append(pydicom.dcmread(f))
-                    else:
-                        datasets.append(pydicom.dcmread(fp))
+                    datasets.append(read_dicom(fp, fs))
                 except Exception as e:
                     raise SeriesLoadError(
                         f"Failed to read DICOM: {e}",
@@ -288,11 +285,7 @@ class LoadDicomSeriesd(MapTransform):
                 # Load all datasets and cache them
                 datasets: List[pydicom.Dataset] = []
                 for fp in uris:
-                    if self.fs is not None:
-                        with self.fs.open_read(fp) as f:
-                            datasets.append(pydicom.dcmread(f))
-                    else:
-                        datasets.append(pydicom.dcmread(fp))
+                    datasets.append(read_dicom(fp, self.fs))
                 d[ck(key, ckeys.DICOM_DATASETS)] = datasets
 
                 meta_tensor = self.transform(uris, datasets=datasets, fs=self.fs)

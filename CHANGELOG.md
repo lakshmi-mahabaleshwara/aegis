@@ -10,6 +10,20 @@ that affect output are called out explicitly under **Changed**.
 ## [Unreleased]
 
 ### Fixed
+- **Series mode hung with `dataloader_num_workers` above 0.** pydicom
+  keeps the file object a dataset was read from, and every DICOM is read
+  through fsspec, whose local file object is closed after the read and
+  cannot be pickled. Each worker's result therefore failed to reach the
+  main process, which waited for it forever with no error (a traceback was
+  only printed from a background thread). The loaders now read through a
+  shared `read_dicom` helper that drops that reference; it is only needed
+  for deferred reads, which Aegis never uses. With cloud storage (S3, GCS,
+  Azure) there was no hang: their file objects pickle by reopening the
+  remote object, so every copy of a dataset (the header scrub's working
+  copy, each worker hand-off) opened it again and left it open. That stops
+  too. Output is unchanged: a 2-worker run over the test corpus matches a
+  0-worker run byte for byte. The default (0 workers) was never affected.
+  Present since cloud storage support was added (0.1.0).
 - **Big Endian DICOMs could not be de-identified.** Every file in the
   retired Explicit VR Big Endian transfer syntax (still found in old
   archives) failed at the save step and went to the not-processed folder:
@@ -106,6 +120,12 @@ that affect output are called out explicitly under **Changed**.
   `api.deidentify`, and MCP batch jobs.
 
 ### Changed
+- **DICOM single-file mode now follows `runtime.dataloader_num_workers`**,
+  as series mode and both image modes already did; it used to run in
+  process whatever the setting. The default stays 0. Each worker loads its
+  own OCR and NER models (about 1 GB) and works on its own file, and up to
+  two finished results per worker wait to be collected, so memory grows
+  with every worker; keep 0 for long cine loops.
 - **Ages in burnt-in text are now redacted** via new `ner.age_patterns`
   (`Age 57Y`, `57 y/o`, `F 57Y`, DICOM `006M`, `M/57`, …). The model has no
   AGE label, so ages were previously always kept. Age patterns run before the
