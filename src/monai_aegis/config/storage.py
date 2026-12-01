@@ -156,6 +156,11 @@ class AegisFileSystem:
         """Check whether *path* exists."""
         return self.fs.exists(path)
 
+    def remove(self, path: str) -> None:
+        """Delete the file at *path*, if there is one."""
+        if self.fs.exists(path):
+            self.fs.rm(path)
+
     def isdir(self, path: str) -> bool:
         """Check whether *path* is a directory."""
         return self.fs.isdir(path)

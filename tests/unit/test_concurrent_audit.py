@@ -122,10 +122,11 @@ class TestConcurrentPixelAuditIsolation(unittest.TestCase):
 
     def test_stats_match_own_image(self):
         # detect_text is mocked to report a detection count derived from
-        # the image content, so each thread can verify it got back the
-        # stats for the image it submitted.
+        # the image it is given (its width: OCR input is normalized, so
+        # pixel values would not survive), so each thread can verify it got
+        # back the stats for the image it submitted.
         def fake_detect_text(pixel_array, reader, config, ner_classifier=None):
-            marker = int(pixel_array.max())  # 10 for image A, 20 for image B
+            marker = pixel_array.shape[1]  # 10 for image A, 20 for image B
             time.sleep(0.001)  # widen the race window
             stats = {
                 'total_detections': marker,
@@ -137,8 +138,8 @@ class TestConcurrentPixelAuditIsolation(unittest.TestCase):
             }
             return [], stats
 
-        image_a = np.full((1, 16, 16), 10, dtype=np.uint8)
-        image_b = np.full((1, 16, 16), 20, dtype=np.uint8)
+        image_a = np.full((1, 16, 10), 10, dtype=np.uint8)
+        image_b = np.full((1, 16, 20), 20, dtype=np.uint8)
 
         results = {'a': [], 'b': []}
         errors = []

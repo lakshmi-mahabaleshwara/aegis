@@ -32,10 +32,18 @@ from monai_aegis.transforms.exceptions import (
 )
 from monai_aegis.transforms import context_keys as ckeys
 from monai_aegis.transforms.context_keys import ck
+from monai_aegis.transforms.dicom_pixels import (
+    as_pixel_tensor,
+    check_pixel_size,
+    pixel_size_limit,
+    take_pixels,
+)
+from monai_aegis.transforms.frame_stream import FrameStream, MultiFrameSource, read_multiframe_header
 
 __all__ = [
     "LoadDicomRaw", "LoadDicomRawd", "SaveDicom", "SaveDicomd",
     "LoadImage", "LoadImaged", "SaveImage", "SaveImaged",
+    "read_dicom",
 ]
 
 logger = logging.getLogger(__name__)
@@ -44,6 +52,35 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Load Transforms (Thread-safe)
 # ---------------------------------------------------------------------------
+
+def read_dicom(uri: str, fs: Optional['AegisFileSystem'] = None) -> pydicom.FileDataset:
+    """Read a whole DICOM file, through *fs* when one is given.
+
+    pydicom keeps any file object other than ``open()``'s in ``ds.buffer``,
+    for deferred reads, which Aegis never uses. Through fsspec that object
+    is closed once read, and it had two effects:
+
+    * a local file cannot be pickled, so a DataLoader worker could not hand
+      the dataset back and the main process waited for it forever;
+    * a cloud file (S3, GCS, Azure) pickles by reopening itself, so every
+      copy of the dataset opened the remote object again and left it open.
+
+    Clearing it leaves the dataset as one read from a path would be.
+
+    Args:
+        uri: Path or URI of the file.
+        fs: Filesystem to read through; ``None`` reads *uri* as a local path.
+
+    Returns:
+        The dataset, pixel data included.
+    """
+    if fs is None:
+        return pydicom.dcmread(uri)
+    with fs.open_read(uri) as f:
+        ds = pydicom.dcmread(f)
+    ds.buffer = None
+    return ds
+
 
 def _to_channel_first(pixel_array: np.ndarray, ds: pydicom.Dataset, uri: str) -> np.ndarray:
     """Convert pydicom's ``pixel_array`` layout to channel-first.
@@ -99,7 +136,9 @@ class LoadDicomRaw(Transform):
     Returns:
         MetaTensor in channel-first format: ``(C, H, W)`` for a single
         frame, ``(C, D, H, W)`` for a multi-frame file (e.g. an ultrasound
-        cine loop).
+        cine loop), in the dtype the pixels are stored in (see
+        :mod:`monai_aegis.transforms.dicom_pixels`). The decoded array is
+        detached from the dataset's ``pixel_array`` cache, not copied.
 
     Raises:
         DicomLoadError: If the DICOM file is corrupted, unreadable,
@@ -137,15 +176,13 @@ class LoadDicomRaw(Transform):
             ds = dataset
         else:
             try:
-                _fs = fs if fs is not None else AegisFileSystem()
-                with _fs.open_read(uri) as f:
-                    ds = pydicom.dcmread(f)
+                ds = read_dicom(uri, fs if fs is not None else AegisFileSystem())
             except Exception:
                 ds = None
 
         if ds is not None:
             try:
-                pixel_array = ds.pixel_array.astype(np.float32)
+                pixel_array = take_pixels(ds)
             except Exception as e:
                 raise DicomLoadError(
                     f"Failed to read DICOM pixel data: {e}",
@@ -163,7 +200,7 @@ class LoadDicomRaw(Transform):
                 'patient_id': getattr(ds, 'PatientID', ''),
                 'study_date': getattr(ds, 'StudyDate', ''),
             }
-            return MetaTensor(torch.as_tensor(pixel_array), meta=meta)
+            return MetaTensor(as_pixel_tensor(pixel_array), meta=meta)
 
 
 class LoadDicomRawd(MapTransform):
@@ -195,6 +232,12 @@ class LoadDicomRawd(MapTransform):
         self.transform = LoadDicomRaw()
         self.fs = fs
         self.input_dir = input_dir
+        # runtime.max_decoded_pixel_mb; None (no limit) without a config.
+        self.max_pixel_bytes = pixel_size_limit(config)
+        # runtime.stream_multiframe: read cine loops a frame at a time
+        # (see frame_stream); off without a config that turns it on.
+        from monai_aegis.config.config_loader import as_bool
+        self.stream_multiframe = as_bool(((config or {}).get('runtime') or {}).get('stream_multiframe'))
         from monai_aegis.transforms.utility import AegisIdentityManager
         self.identity_manager = AegisIdentityManager.from_config(config) if config else None
 
@@ -221,19 +264,20 @@ class LoadDicomRawd(MapTransform):
         for key in self.key_iterator(d):
             uri = str(d[key])
             try:
+                if self.stream_multiframe and self._load_streamed(d, key, uri):
+                    continue
+
                 ds = None
                 
                 # Content-driven: try DICOM load first (handles extensionless files)
                 try:
-                    if self.fs is not None:
-                        with self.fs.open_read(uri) as f:
-                            ds = pydicom.dcmread(f)
-                    else:
-                        ds = pydicom.dcmread(uri)
+                    ds = read_dicom(uri, self.fs)
                 except Exception:
                     ds = None  # Not a DICOM — fall through to image loading
 
                 if ds is not None:
+                    # From the header, before any pixels are decoded.
+                    check_pixel_size([ds], self.max_pixel_bytes, uri, "LoadDicomRawd")
                     d[ck(key, ckeys.DICOM_DATASET)] = ds
 
                 from monai_aegis.transforms.utility import resolve_target_token
@@ -265,6 +309,38 @@ class LoadDicomRawd(MapTransform):
                     transform="LoadDicomRawd",
                 ) from e
         return d
+
+    def _load_streamed(self, d: Dict[Hashable, Any], key: Hashable, uri: str) -> bool:
+        """Put *uri* in *d* as a :class:`MultiFrameSource`, if it is a cine loop that can be streamed.
+
+        Writes the same keys as a whole load, with the source in place of
+        the volume tensor. Returns False (nothing written) for any other
+        file, which is then loaded whole.
+
+        Raises:
+            PixelDataTooLargeError: Above ``runtime.max_decoded_pixel_mb``.
+        """
+        header = read_multiframe_header(uri, self.fs)
+        if header is None:
+            return False
+        ds, pixel_vr = header
+        check_pixel_size([ds], self.max_pixel_bytes, uri, "LoadDicomRawd")
+        source = MultiFrameSource.open(uri, self.fs, ds, pixel_vr)
+        if source is None:
+            return False
+
+        from monai_aegis.transforms.utility import resolve_target_token
+        target_token = resolve_target_token(
+            uri=uri,
+            identity_manager=self.identity_manager,
+            input_dir=self.input_dir,
+            fs=self.fs,
+        )
+        d[ck(key, ckeys.DICOM_DATASET)] = ds
+        d[key] = source
+        d[ck(key, ckeys.TARGET_TOKEN)] = target_token
+        d[ck(key, ckeys.META_DICT)] = source.meta
+        return True
 
 
 # ---------------------------------------------------------------------------
@@ -318,14 +394,22 @@ class SaveDicom(Transform):
             is_cloud=self.fs is not None and self.fs.protocol != 'file'
         )
 
+        pixel_stream = dataset.get('PixelData', None)
+        if isinstance(pixel_stream, FrameStream):
+            self._write_streamed(dataset, out_path, pixel_stream)
+            logger.info(f"Saved scrubbed DICOM to {out_path}")
+            return out_path
+
+        # dcmwrite, not save_as: save_as refuses to write a Big Endian file in
+        # the Little Endian syntax the scrub gives it; dcmwrite re-encodes it.
         try:
             if self.fs is not None:
                 self.fs.makedirs(self.fs.dirname(out_path))
                 with self.fs.open_write(out_path) as f:
-                    dataset.save_as(f)
+                    pydicom.dcmwrite(f, dataset)
             else:
                 os.makedirs(os.path.dirname(out_path), exist_ok=True)
-                dataset.save_as(out_path)
+                pydicom.dcmwrite(out_path, dataset)
         except Exception as e:
             raise DicomSaveError(
                 f"Failed to save scrubbed DICOM: {e}",
@@ -334,6 +418,48 @@ class SaveDicom(Transform):
             ) from e
         logger.info(f"Saved scrubbed DICOM to {out_path}")
         return out_path
+
+    def _write_streamed(self, dataset: pydicom.Dataset, out_path: str, stream: FrameStream) -> None:
+        """Write a dataset whose Pixel Data is a cine loop streamed from its file.
+
+        Frames are decoded while the file is written, so a frame that fails
+        to decode fails the write part way: the partial file is removed.
+        The source file is released either way.
+
+        Raises:
+            DicomSaveError: If the file cannot be written.
+        """
+        opened = False
+        try:
+            if self.fs is not None:
+                self.fs.makedirs(self.fs.dirname(out_path))
+                with self.fs.open_write(out_path) as f:
+                    opened = True
+                    pydicom.dcmwrite(f, dataset)
+            else:
+                os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                with open(out_path, "wb") as f:
+                    opened = True
+                    pydicom.dcmwrite(f, dataset)
+        except Exception as e:
+            if opened:
+                self._remove_partial(out_path)
+            raise DicomSaveError(
+                f"Failed to save scrubbed DICOM: {e}",
+                uri=out_path,
+                transform="SaveDicom",
+            ) from e
+        finally:
+            stream.release()
+
+    def _remove_partial(self, out_path: str) -> None:
+        try:
+            if self.fs is not None:
+                self.fs.remove(out_path)
+            elif os.path.exists(out_path):
+                os.remove(out_path)
+        except Exception:
+            logger.warning("Could not remove the partial output %s", out_path, exc_info=True)
 
 
 class SaveDicomd(MapTransform, ThreadUnsafe):

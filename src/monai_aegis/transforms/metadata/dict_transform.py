@@ -20,8 +20,10 @@ multi-frame         ``{key}_dicom_datasets[0]``     ``{key}_scrubbed_ds``,
 ==================  ==============================  ==================================
 
 In every mode ``{key}`` itself is replaced by the scrubbed pixels as a
-float32 channel-first array (a ``MetaTensor`` carrying the original
-``.meta`` when the input was one, otherwise a plain ``ndarray``).
+channel-first array in the input's dtype, float32 for floating-point
+input (a ``MetaTensor`` carrying the original ``.meta`` when the input was
+one, otherwise a plain ``ndarray``). When the input already holds exactly
+the scrubbed pixels, as in the pipelines, it is reused rather than copied.
 
 **Thread-safe**: operates in-memory only. Use :py:class:`SaveDicomd` /
 :py:class:`SaveDicomSeriesd` for file persistence as a separate step.
@@ -38,6 +40,8 @@ from monai.transforms import MapTransform
 
 from monai_aegis.transforms import context_keys as ckeys
 from monai_aegis.transforms.context_keys import ck
+from monai_aegis.transforms.dicom_pixels import as_pixel_tensor, decoded_dtype, forget_decoded_pixels
+from monai_aegis.transforms.frame_stream import MultiFrameSource
 from monai_aegis.transforms.exceptions import MetadataScrubError
 from monai_aegis.transforms.metadata.constants import (
     CHANNELS_MONO,
@@ -73,6 +77,8 @@ def _rescale_if_normalized(pix: np.ndarray, ds: pydicom.Dataset) -> np.ndarray:
     """Undo [0, 1] normalisation using the source dataset's pixel range."""
     if pix.max() <= NORMALIZED_MAX:
         orig_max = ds.get(KW_LARGEST_IMAGE_PIXEL_VALUE, DEFAULT_LARGEST_PIXEL_VALUE)
+        if not np.issubdtype(pix.dtype, np.floating):
+            pix = pix.astype(np.float32)        # as when volumes were float32: no integer overflow
         pix = pix * orig_max
     return pix
 
@@ -82,6 +88,48 @@ def _wrap_like(original: Any, array: np.ndarray) -> Any:
     if isinstance(original, MetaTensor):
         return MetaTensor(torch.as_tensor(array), meta=original.meta)
     return array
+
+
+# Dtypes ``inject_pixel_data`` stores as they are (any other is written as
+# 16-bit), so decoding the scrubbed dataset gives back the injected array.
+_STORED_AS_IS_DTYPES = (np.uint8, np.uint16, np.int16)
+
+
+def _output_dtype(pix: np.ndarray) -> np.dtype:
+    """dtype of the scrubbed tensor: the input's, or float32 for floating-point input."""
+    return np.dtype(np.float32) if np.issubdtype(pix.dtype, np.floating) else pix.dtype
+
+
+def _to_storage(pix: np.ndarray, ds: pydicom.Dataset) -> np.ndarray:
+    """*pix* in the dtype pydicom decodes *ds* to, ready for ``inject_pixel_data``.
+
+    C order, so injection needs no contiguous copy of its own. Any decoded
+    pixels still cached on the source dataset are freed: they are no longer
+    needed, and ``copy.deepcopy`` in the scrub would copy them again.
+    """
+    stored = pix.astype(decoded_dtype(ds), order="C")
+    forget_decoded_pixels(ds)
+    return stored
+
+
+def _stored_as_is(layout: np.ndarray, pix: np.ndarray, stored: np.ndarray) -> bool:
+    """True when decoding the scrubbed dataset would only give back *layout*.
+
+    That is the usual case: the input was not rescaled (*pix* is *layout*),
+    and *stored* holds exactly its values (the same dtype, or float32
+    input with integer values) in a dtype and shape that injection writes
+    unchanged (it drops a 4th, alpha, channel). Float32 input is compared
+    one frame at a time, without a full-size temporary.
+    """
+    if pix is not layout or layout.dtype != _output_dtype(layout):
+        return False
+    if stored.dtype not in _STORED_AS_IS_DTYPES or (stored.ndim >= 3 and stored.shape[-1] == 4):
+        return False
+    if layout.dtype == stored.dtype:
+        return True
+    return layout.shape == stored.shape and all(
+        np.array_equal(a, b) for a, b in zip(layout, stored)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -153,6 +201,10 @@ class ScrubDicomMetadatad(MapTransform):
                     d = self._scrub_series(d, key, datasets_list)
                     continue
 
+                if isinstance(d[key], MultiFrameSource):
+                    d = self._scrub_streamed(d, key, fpath)
+                    continue
+
                 d = self._scrub_single(d, key, fpath)
 
             except MetadataScrubError:
@@ -206,32 +258,74 @@ class ScrubDicomMetadatad(MapTransform):
         if ds_orig is None:
             ds_orig = pydicom.dcmread(fpath)
 
+        layout = pix
         pix = _rescale_if_normalized(pix, ds_orig)
+        stored = _to_storage(pix, ds_orig)
 
         scrubbed_ds, tag_actions = self.transform.scrub(
             uri=fpath,
-            pixel_data=pix.astype(ds_orig.pixel_array.dtype),
+            pixel_data=stored,
             dataset=ds_orig
         )
 
         d[ck(key, ckeys.SCRUBBED_DS)] = scrubbed_ds
         d[ck(key, ckeys.TAG_ACTIONS)] = tag_actions
 
+        unchanged = _stored_as_is(layout, pix, stored)
+        del stored
+
         # DICOM layout -> channel-first
-        if hasattr(scrubbed_ds, 'pixel_array'):
-            scrubbed_pix = scrubbed_ds.pixel_array.astype(np.float32)
-            if is_volume:
-                if scrubbed_pix.ndim == 3:                  # (D, H, W)
-                    scrubbed_pix = scrubbed_pix[np.newaxis, ...]
-                elif scrubbed_pix.ndim == 4 and scrubbed_pix.shape[-1] == CHANNELS_RGB:
-                    scrubbed_pix = np.transpose(scrubbed_pix, (3, 0, 1, 2))
-            elif scrubbed_pix.ndim == 2:
+        if unchanged:
+            # The input already holds the scrubbed pixels: decoding them back
+            # would only make another copy of the whole volume.
+            scrubbed_pix = layout
+        elif hasattr(scrubbed_ds, 'pixel_array'):
+            scrubbed_pix = scrubbed_ds.pixel_array.astype(_output_dtype(layout), copy=False)
+        else:
+            return d
+        if is_volume:
+            if scrubbed_pix.ndim == 3:                  # (D, H, W)
                 scrubbed_pix = scrubbed_pix[np.newaxis, ...]
-            elif scrubbed_pix.ndim == 3 and scrubbed_pix.shape[-1] == CHANNELS_RGB:
-                scrubbed_pix = np.transpose(scrubbed_pix, (2, 0, 1))
+            elif scrubbed_pix.ndim == 4 and scrubbed_pix.shape[-1] == CHANNELS_RGB:
+                scrubbed_pix = np.transpose(scrubbed_pix, (3, 0, 1, 2))
+        elif scrubbed_pix.ndim == 2:
+            scrubbed_pix = scrubbed_pix[np.newaxis, ...]
+        elif scrubbed_pix.ndim == 3 and scrubbed_pix.shape[-1] == CHANNELS_RGB:
+            scrubbed_pix = np.transpose(scrubbed_pix, (2, 0, 1))
 
-            d[key] = _wrap_like(d[key], scrubbed_pix)
+        d[key] = _wrap_like(d[key], scrubbed_pix)
+        return d
 
+    def _scrub_streamed(
+        self,
+        d: Dict[Hashable, Any],
+        key: Hashable,
+        fpath: str,
+    ) -> Dict[Hashable, Any]:
+        """Scrub a cine loop streamed from its file (``{key}`` a ``MultiFrameSource``).
+
+        ``{key}_scrubbed_ds`` + ``{key}_tag_actions`` out, as in single-file
+        mode; the scrubbed dataset's Pixel Data is a stream of the redacted
+        frames, read from the file as it is saved. ``{key}`` stays the
+        (redacted) source.
+        """
+        source = d[key]
+        if source.value_range is None or source.value_range[1] <= NORMALIZED_MAX:
+            # Not redacted by RedactPixelPHId (no value range: a pipeline
+            # without it), or a (nearly blank) volume _rescale_if_normalized
+            # rescales as a whole: load it whole and take the in-memory path.
+            from monai_aegis.transforms.io import read_dicom
+            d[ck(key, ckeys.DICOM_DATASET)] = read_dicom(source.uri, source.fs)
+            d[key] = MetaTensor(as_pixel_tensor(source.to_array()), meta=source.meta)
+            return self._scrub_single(d, key, fpath)
+
+        scrubbed_ds, tag_actions = self.transform.scrub(
+            uri=fpath,
+            pixel_data=source,
+            dataset=d.get(ck(key, ckeys.DICOM_DATASET)),
+        )
+        d[ck(key, ckeys.SCRUBBED_DS)] = scrubbed_ds
+        d[ck(key, ckeys.TAG_ACTIONS)] = tag_actions
         return d
 
     # ------------------------------------------------------------------
@@ -264,19 +358,26 @@ class ScrubDicomMetadatad(MapTransform):
                 transform=DICT_TRANSFORM_NAME,
             )
 
+        layout = pixel_data
         pixel_data = _rescale_if_normalized(pixel_data, dataset)
+        stored = _to_storage(pixel_data, dataset)
 
         fpath = d.get(ck(key, ckeys.META_DICT), {}).get(META_FILENAME_KEY, "")
         scrubbed_ds, tag_actions = self.transform.scrub(
             uri=str(fpath),
-            pixel_data=pixel_data.astype(dataset.pixel_array.dtype),
+            pixel_data=stored,
             dataset=dataset,
         )
         d[ck(key, ckeys.SCRUBBED_DS)] = scrubbed_ds
         d[ck(key, ckeys.TAG_ACTIONS)] = tag_actions
 
-        # DICOM layout -> channel-first
-        scrubbed_pix = scrubbed_ds.pixel_array.astype(np.float32)
+        unchanged = _stored_as_is(layout, pixel_data, stored)
+        del stored
+
+        # DICOM layout -> channel-first (as in single-file mode, the input
+        # is reused when it already holds the scrubbed pixels)
+        scrubbed_pix = (layout if unchanged
+                        else scrubbed_ds.pixel_array.astype(_output_dtype(layout), copy=False))
         if scrubbed_pix.ndim == 3:
             scrubbed_pix = scrubbed_pix[np.newaxis, ...]
         elif scrubbed_pix.ndim == 4 and scrubbed_pix.shape[-1] == CHANNELS_RGB:
@@ -331,7 +432,7 @@ class ScrubDicomMetadatad(MapTransform):
 
             scrubbed_ds, slice_tag_actions = self.transform.scrub(
                 uri=fp,
-                pixel_data=slice_pix.astype(ds_orig.pixel_array.dtype),
+                pixel_data=slice_pix.astype(decoded_dtype(ds_orig)),
                 dataset=ds_orig
             )
 
@@ -348,7 +449,7 @@ class ScrubDicomMetadatad(MapTransform):
         scrubbed_volume = volume.copy()
         for i, sds in enumerate(scrubbed_datasets):
             if hasattr(sds, 'pixel_array'):
-                sp = sds.pixel_array.astype(np.float32)
+                sp = sds.pixel_array                # cast to the volume's dtype on assignment
                 if sp.ndim == 2:
                     scrubbed_volume[0, i, :, :] = sp
                 elif sp.ndim == 3 and sp.shape[-1] == CHANNELS_RGB:

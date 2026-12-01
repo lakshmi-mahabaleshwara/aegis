@@ -248,5 +248,87 @@ class TestLoadDicomRawdDicom(unittest.TestCase):
             self.assertIsNone(result['image_target_token'])
 
 
+def _write_dicom(path):
+    """Write a small 16-bit DICOM file and return its pixels."""
+    import pydicom
+    from pydicom.dataset import FileDataset
+    from pydicom.uid import ExplicitVRLittleEndian
+
+    file_meta = pydicom.Dataset()
+    file_meta.MediaStorageSOPClassUID = '1.2.840.10008.5.1.4.1.1.2'
+    file_meta.MediaStorageSOPInstanceUID = pydicom.uid.generate_uid()
+    file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+    ds = FileDataset(path, {}, file_meta=file_meta, preamble=b"\x00" * 128)
+    px = np.arange(100, dtype=np.uint16).reshape(10, 10)
+    ds.Rows, ds.Columns = px.shape
+    ds.BitsAllocated, ds.BitsStored, ds.HighBit = 16, 16, 15
+    ds.PixelRepresentation = 0
+    ds.SamplesPerPixel = 1
+    ds.PhotometricInterpretation = 'MONOCHROME2'
+    ds.PixelData = px.tobytes()
+    ds.Modality = 'CT'
+    ds.PatientID = 'TEST123'
+    ds.save_as(path, enforce_file_format=True)
+    return px
+
+
+class TestDatasetsLeaveWorkers(unittest.TestCase):
+    """A dataset read through a filesystem must survive a DataLoader worker's hand-off.
+
+    The worker pickles its result for the main process. pydicom used to keep
+    the closed file the dataset was read from: a local one could not be
+    pickled, so the result was lost and the main process waited forever.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.path = os.path.join(self.tmp, 'scan.dcm')
+        self.px = _write_dicom(self.path)
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_read_through_local_filesystem_keeps_no_file(self):
+        import pickle
+        from monai_aegis.config.storage import AegisFileSystem
+        from monai_aegis.transforms.io import read_dicom
+
+        ds = read_dicom(self.path, AegisFileSystem())
+
+        self.assertIsNone(ds.buffer)
+        back = pickle.loads(pickle.dumps(ds))
+        np.testing.assert_array_equal(back.pixel_array, self.px)
+        self.assertEqual(back.PatientID, 'TEST123')
+
+    def test_read_through_remote_filesystem_keeps_no_file(self):
+        # A cloud file pickles by reopening itself; it must not be kept either.
+        from monai_aegis.config.storage import AegisFileSystem
+        from monai_aegis.transforms.io import read_dicom
+
+        fs = AegisFileSystem(protocol='memory')
+        with open(self.path, 'rb') as src, fs.open_write('/mem/scan.dcm') as dst:
+            dst.write(src.read())
+
+        ds = read_dicom('/mem/scan.dcm', fs)
+
+        self.assertIsNone(ds.buffer)
+        np.testing.assert_array_equal(ds.pixel_array, self.px)
+
+    def test_loader_result_survives_the_hand_off(self):
+        # With the worker's own pickler: plain pickle cannot load a uint16
+        # tensor (a torch limitation), the worker's shared-memory one can.
+        import pickle
+        import torch.multiprocessing  # noqa: F401  registers the workers' tensor reductions
+        from multiprocessing.reduction import ForkingPickler
+        from monai_aegis.config.storage import AegisFileSystem
+
+        result = LoadDicomRawd(keys=['image'], fs=AegisFileSystem())({'image': self.path})
+
+        back = pickle.loads(ForkingPickler.dumps(result))
+        np.testing.assert_array_equal(back['image_dicom_dataset'].pixel_array, self.px)
+        np.testing.assert_array_equal(np.asarray(back['image'])[0], self.px)
+
+
 if __name__ == '__main__':
     unittest.main()

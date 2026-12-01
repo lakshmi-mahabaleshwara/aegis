@@ -190,6 +190,8 @@ paths:
 
 runtime:
   dataloader_num_workers: 0
+  max_decoded_pixel_mb: 4096    # larger DICOM inputs go to not-processed; 0 = no limit
+  stream_multiframe: true       # cine loops processed a frame at a time (same output)
 
 reporting:
   save_ground_truth: true   # true → write aegis_pixel_detections.csv + aegis_tag_actions.csv

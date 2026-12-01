@@ -372,10 +372,11 @@ class TestPixelRedactionWithUSMask(unittest.TestCase):
         self.assertEqual(output.shape, (1, 6, 100, 100))
         self.assertTrue(np.all(output[:, :, :, :50] == 200.0), "diagnostic region not restored")
         self.assertTrue(np.all(output[:, :, :, 50:] == 0.0), "PHI zone not redacted on every frame")
-        mask = result['image_redaction_mask']
+        mask = result['image_redaction_mask']        # one (H, W) mask for all frames
         self.assertEqual(mask.dtype, np.uint8)
-        self.assertEqual(int(mask.sum()), 6 * 100 * 50)
-        self.assertTrue(np.all(mask[:, :, :, 50:] == 1) and not mask[:, :, :, :50].any())
+        self.assertEqual(mask.shape, (100, 100))
+        self.assertEqual(int(mask.sum()), 100 * 50)
+        self.assertTrue(np.all(mask[:, 50:] == 1) and not mask[:, :50].any())
 
 
 class TestSeriesModeUnion(unittest.TestCase):

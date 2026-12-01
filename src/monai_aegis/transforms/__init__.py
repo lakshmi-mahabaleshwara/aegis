@@ -43,6 +43,7 @@ from monai_aegis.transforms.discovery import (
 from monai_aegis.transforms.exceptions import (
     AegisTransformError,
     DicomLoadError,
+    PixelDataTooLargeError,
     ImageLoadError,
     PixelRedactionError,
     MetadataScrubError,
@@ -95,6 +96,7 @@ __all__ = [
     "PixelRedactionError",
     "MetadataScrubError",
     "DicomSaveError",
+    "PixelDataTooLargeError",
     "SeriesLoadError",
     "SeriesSaveError",
 ]
