@@ -10,6 +10,20 @@ that affect output are called out explicitly under **Changed**.
 ## [Unreleased]
 
 ### Added
+- **`ocr.low_confidence_action`** (`review` in the packaged config, also
+  the default when absent): what happens to text OCR reads below
+  `ocr.confidence_threshold`. `review` keeps today's behaviour: the file
+  goes to the not-processed folder for a person to check. `redact` blacks
+  that text out on every frame like PHI and releases the file; report rows
+  mark it `low_confidence_redacted`, it is counted in
+  `low_confidence_redacted_count` (not `low_confidence_count`, which the
+  runners hold files on), and the envelope's `needs_manual_review` stays
+  false for it. Any other value is refused with a `ValueError`. Scanner
+  labels OCR reads unreliably are blacked out too: on 60 synthetic lung
+  ultrasound frames, `redact` released all 60 (27 held with `review`),
+  removed all PHI, and blacked out 31 of 660 scanner-marker readings
+  (mostly MI values). The benchmark that prompted it held 21 of 119 cine
+  loops, none of them for PHI.
 - **Cine loops are processed a frame at a time** (`runtime.stream_multiframe`,
   on in the packaged config). A multi-frame DICOM used to be decoded whole,
   so memory grew with the loop's length: a 2.6 GB loop (1,800 frames of
@@ -38,6 +52,30 @@ that affect output are called out explicitly under **Changed**.
   432 MB counts as 432 MB.
 
 ### Fixed
+- **A time beside a date was left visible when OCR misread its spacing.**
+  OCR often splits "08/01/2021 23:16" into two fragments, and the time was
+  only redacted when it read exactly `HH:MM`: `23: 16`, `23 :16`, `23:1Z`,
+  or `23.16` (which the clinical "standalone decimal" pattern keeps) stayed
+  on screen. In the benchmark on 119 cine loops, 47% of burnt-in
+  date/time boxes were left partly visible; a local reproduction with real
+  OCR traced this to the time fragment. Line context now
+  redacts a time-shaped fragment right beside a date (before or after it),
+  tolerating OCR's spacing and look-alike characters, even where the
+  clinical patterns would keep it alone. A time on its own, and values after
+  a date (`MI 0.6`, `2.8MHz`), are not affected.
+- **Middle initials were left visible after a redacted name.** Two causes:
+  redaction padding stopped at the anti-aliased (grey) first column of the
+  initial's letter, treating it as image content, so the initial OCR had
+  dropped stayed on screen; and when OCR did read the initial, often wrongly
+  ("6 ." for "G."), it was classified on its own and kept. Padding now
+  crosses up to two such grey columns (a wider grey run is still image
+  content and still stops it), and line context redacts a single-character
+  initial or a name suffix (`Jr.`, `III`) right after a redacted name, even
+  a letter on the clinical allowlist (`M`, `B`). On 60 synthetic frames,
+  name boxes fully removed rose from 82% to 97% and frames with all PHI
+  removed from 77% to 95%; every frame that would be released had all its
+  PHI removed, scanner markers were untouched (99.7%, the same two as
+  before) and no fan pixel changed.
 - **Multi-frame files that shared a series were never de-identified.** In
   series mode, two cine loops with the same Series UID and image size, or
   a cine loop beside still images of the same size, were grouped into one
@@ -157,6 +195,9 @@ that affect output are called out explicitly under **Changed**.
   `api.deidentify`, and MCP batch jobs.
 
 ### Changed
+- Pixel redaction output changes as a result of the two fixes above:
+  more of the date/time line and of the name line (initials, suffixes) is
+  redacted. Nothing that was redacted before is kept now.
 - **The redaction mask of a volume is one `(H, W)` frame**
   (`image_redaction_mask` for multi-frame files and series): 1 where
   redaction changed the pixel on at least one frame. It used to have the

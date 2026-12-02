@@ -75,6 +75,15 @@ ocr:
   decoder: 'beamsearch'
   beam_width: 5
   confidence_threshold: 0.4
+  # Text OCR reads below confidence_threshold could be PHI that was never
+  # classified. What happens to it:
+  #   review: the file is not released; it goes to the not-processed folder
+  #           for a person to check.
+  #   redact: that text is blacked out on every frame like PHI and the file
+  #           is released. Nothing unreadable stays visible, but scanner
+  #           labels OCR misreads (e.g. a TIs value) are blacked out too.
+  # Report rows mark these regions low_confidence / low_confidence_redacted.
+  low_confidence_action: review
   # OCR drops very short tokens beside longer ones, e.g. the middle initial
   # in "Brandy S.", so they are never classified and stay visible next to a
   # redacted name. A redacted box therefore also grows left/right over
@@ -114,7 +123,10 @@ ner:
   # "23:16" after a date. With line_context on, fragments on the same line
   # are also classified together, and every fragment inside a PHI span found
   # in the joined line is redacted. It only adds redaction, never removes
-  # it, and fragments matching the clinical allowlist/patterns stay kept.
+  # it, and fragments matching the clinical allowlist/patterns stay kept,
+  # with two exceptions: a time right beside a date, however OCR spaced or
+  # misread it ("23: 16", "23.16"), and a middle initial or suffix right
+  # after a name ("S.", "6 ." for "G.", "Jr.") are redacted with them.
   line_context: true
   line_gap_ratio: 1.5   # max gap between fragments of one line, in text heights
 

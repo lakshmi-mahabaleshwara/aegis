@@ -27,6 +27,56 @@ from monai_aegis.transforms.utility import AegisIdentityManager
 
 logger = logging.getLogger(__name__)
 
+# A time and a middle initial are PHI because of what they stand next to, not on
+# their own: "23:16" is the time of the date before it, "S." the initial of the
+# name before it. OCR often reads both imperfectly ("23: 16", "23 :16", "23.16",
+# "23:1Z", "6 ." for "G."), so the shapes allow spacing and look-alike characters.
+_DIGIT = r'[0-9OoIlSZ]'                    # a digit, or a letter OCR mistakes for one
+_DATE = r'(?:\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}|\d{4}[-/.]\d{1,2}[-/.]\d{1,2})'
+_DATE_AT_END = re.compile(rf'(?:^|\s){_DATE}\s*$')
+_DATE_AT_START = re.compile(rf'^\s*{_DATE}(?:\s|$)')
+_TIME_ONLY = re.compile(
+    rf'^(?=.*\d)\s*{_DIGIT}{{1,2}}\s*[:;.,\s]\s*{_DIGIT}{{2}}(?:\s*[:;.]\s*{_DIGIT}{{2}})?'
+    r'\s*(?:[AaPp]\.?\s*[Mm]\.?)?\s*$')
+_INITIAL_ONLY = re.compile(r'^\s*(?:[A-Za-z0-9]\s*\.?|(?i:jr|sr|ii|iii|iv)\.?)\s*$')
+_HAS_LETTER = re.compile(r'[A-Za-z]')
+
+
+def flag_neighbours(fragments: List[str], flags: List[bool]) -> List[bool]:
+    """Extend PHI flags along one OCR line to the pieces that belong to a neighbour.
+
+    - A **time right after a date**, or right before one ("08/01/2021" +
+      "23: 16"), however OCR spaced or misread it. This holds even for a
+      piece the clinical patterns keep on its own ("23.16" looks like a
+      decimal).
+    - A **middle initial or name suffix** ("S.", "6 ." for a misread "G.",
+      "Jr.") right after a flagged piece that holds letters and is not a date
+      or a time, i.e. after a name. This holds even for a single letter on the
+      clinical allowlist ("M", "B").
+
+    Only ever adds flags.
+
+    Args:
+        fragments: The OCR text of one line's pieces, left to right.
+        flags: The PHI flag of each piece so far.
+
+    Returns:
+        The flags, with these neighbours added.
+    """
+    out = list(flags)
+    for i in range(1, len(fragments)):
+        prev, cur = fragments[i - 1], fragments[i]
+        if _TIME_ONLY.match(cur) and _DATE_AT_END.search(prev):
+            out[i] = True
+        if _TIME_ONLY.match(prev) and _DATE_AT_START.search(cur):
+            out[i - 1] = True
+    for i in range(1, len(fragments)):
+        prev, cur = fragments[i - 1], fragments[i]
+        if (out[i - 1] and _INITIAL_ONLY.match(cur) and _HAS_LETTER.search(prev)
+                and not _DATE_AT_END.search(prev) and not _TIME_ONLY.match(prev)):
+            out[i] = True
+    return out
+
 
 class PHIClassifier:
     """

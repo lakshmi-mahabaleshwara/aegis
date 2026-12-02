@@ -432,8 +432,9 @@ def deidentify_file(input_path: str, output_dir: str = "") -> dict:
     instead. Call warm_up first so models are loaded.
 
     Returns JSON counts only: pixel regions detected, decisions per category
-    (redacted / safelisted / low_confidence), header tags scrubbed, timing,
-    and needs_manual_review (true when low-confidence regions were found).
+    (redacted / safelisted / low_confidence, plus low_confidence_redacted
+    with ocr.low_confidence_action: redact), header tags scrubbed, timing,
+    and needs_manual_review (true when low-confidence regions were left for review).
     Never returns image data, OCR text, or DICOM tag values.
     """
     try:
