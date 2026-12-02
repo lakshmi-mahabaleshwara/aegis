@@ -121,7 +121,8 @@ reports:
 
 - **`aegis_pixel_detections.csv`** — one row per OCR region: bounding box,
   frame index, salted `text_token` (never verbatim text), confidence, and
-  `decision` (`redacted` / `safelisted` / `low_confidence`).
+  `decision` (`redacted` / `safelisted` / `low_confidence`, or
+  `low_confidence_redacted` with `ocr.low_confidence_action: redact`).
 - **`aegis_tag_actions.csv`** — one row per header tag: tag, keyword, action
   (`REMOVE` / `DUMMY` / `ZERO` / `KEEP` / `ATTEST`), and original vs.
   de-identified `SOPInstanceUID`. `ATTEST` rows are the PS3.15 attestation
@@ -145,7 +146,8 @@ All behavior lives in `monai_aegis/config/config.yaml` (supports
   redacted (device names, probe IDs). Add here to fix false positives.
 - **`ner.phi_heuristic_patterns`** — regexes force-redacted. Add here to fix
   false negatives.
-- **`ocr.confidence_threshold`** — below it, files route to manual review.
+- **`ocr.confidence_threshold`** — below it, files route to manual review;
+  `ocr.low_confidence_action: redact` blacks that text out and releases the file instead.
 - **`storage.protocol`** — `file` / `s3` / `gs` / `az` for cloud I/O; use a
   `config.prod.yaml` overlay via `AEGIS_CONFIG_OVERRIDE`.
 - **Offline mode** — `AEGIS_HF_OFFLINE=true` and `AEGIS_MODEL_DOWNLOADS=false`

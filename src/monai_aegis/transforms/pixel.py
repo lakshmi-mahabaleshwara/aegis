@@ -115,10 +115,13 @@ def _apply_line_context(
     See :meth:`PHIClassifier.classify_line`. Only lines with two or more
     fragments, at least one of them not yet flagged, are re-classified, all
     in one :meth:`PHIClassifier.classify_lines` call (batched on a GPU).
+    Then a time beside a date and a middle initial after a name are flagged
+    too (:func:`~monai_aegis.transforms.ner_classifier.flag_neighbours`).
     Controlled by ``ner.line_context`` (default on) and
     ``ner.line_gap_ratio``.
     """
     from monai_aegis.config.config_loader import as_bool
+    from monai_aegis.transforms.ner_classifier import flag_neighbours
     ner_cfg = config.get('ner', {}) or {}
     if not as_bool(ner_cfg.get('line_context'), default=True):
         return phi_flags
@@ -134,19 +137,27 @@ def _apply_line_context(
         for i, flagged in zip(line, line_flags):
             if flagged is True:
                 flags[i] = True
+        # A time beside a date, an initial after a name: PHI by what they stand next to.
+        neighbours = flag_neighbours([results[i][1] for i in line], [flags[i] for i in line])
+        for i, flagged in zip(line, neighbours):
+            if flagged:
+                flags[i] = True
     return flags
 
 
 # Redaction padding: a column beside a redacted box counts as more text when at
 # least INK_MIN_PIXELS of its pixels are within INK_TOLERANCE (per channel) of
 # the box's text colour and at most MAX_FOREIGN_FRACTION are neither text nor
-# background colour. A mostly-foreign column is image content (e.g. speckle in
-# an ultrasound fan, which can hit the text colour) and ends the extension.
-# Boxes whose text barely differs from the background (MIN_TEXT_CONTRAST) are
-# not extended.
+# background colour. A run of more than MAX_FOREIGN_RUN mostly-foreign columns
+# is image content (e.g. speckle in an ultrasound fan, which can hit the text
+# colour) and ends the extension; one or two such columns are the anti-aliased
+# edge of a letter (the grey first column of "K" in "Riley K."), which the
+# extension crosses without counting them as ink. Boxes whose text barely
+# differs from the background (MIN_TEXT_CONTRAST) are not extended.
 INK_TOLERANCE = 48
 INK_MIN_PIXELS = 2
 MAX_FOREIGN_FRACTION = 0.5
+MAX_FOREIGN_RUN = 2
 MIN_TEXT_CONTRAST = 60
 INK_GAP_RATIO = 0.8      # stop after a run of blank columns wider than this x height
 INK_MARGIN = 2           # px kept around the last ink column (anti-aliasing)
@@ -174,16 +185,23 @@ def _ink_extent(
     """Walk *columns* outward from a box edge; return the last column holding text ink.
 
     Stops at the first run of more than *max_gap* columns without ink, and
-    at the first column that is mostly neither text nor background colour.
+    at the first run of more than ``MAX_FOREIGN_RUN`` columns that are mostly
+    neither text nor background colour. A shorter run of those (a letter's
+    anti-aliased edge) is crossed, and counts as columns without ink.
     """
     text, background = colours
-    last, blank = None, 0
+    last, blank, foreign = None, 0, 0
     for c in columns:
         col = image[y0:y1, c].reshape(y1 - y0, -1).astype(np.float32)
         is_text = np.abs(col - text).max(axis=1) <= INK_TOLERANCE
         is_background = np.abs(col - background).max(axis=1) <= INK_TOLERANCE
         if (~is_text & ~is_background).sum() > MAX_FOREIGN_FRACTION * (y1 - y0):
-            break
+            foreign += 1
+            blank += 1
+            if foreign > MAX_FOREIGN_RUN or blank > max_gap:
+                break
+            continue
+        foreign = 0
         if is_text.sum() >= INK_MIN_PIXELS:
             last, blank = c, 0
         else:
@@ -267,6 +285,28 @@ def pad_redaction_boxes(
     return padded
 
 
+LOW_CONFIDENCE_ACTIONS = ('review', 'redact')
+
+
+def low_confidence_action(config: Dict[str, Any]) -> str:
+    """``ocr.low_confidence_action``: what happens to text OCR cannot read confidently.
+
+    ``review`` (default): the text is left as it is and counted in
+    ``low_confidence_count``, so the runners send the file to the review
+    folder. ``redact``: the text is redacted like PHI and the file is not
+    held back for it.
+
+    Raises:
+        ValueError: For any other value.
+    """
+    value = (config.get('ocr', {}) or {}).get('low_confidence_action')
+    action = 'review' if value is None else str(value).strip().lower()
+    if action not in LOW_CONFIDENCE_ACTIONS:
+        raise ValueError(
+            f"ocr.low_confidence_action must be one of {', '.join(LOW_CONFIDENCE_ACTIONS)}; got {value!r}")
+    return action
+
+
 def _make_detection(bbox: Any, text: str, prob: float, decision: str) -> Dict[str, Any]:
     """Build one per-region audit record for ground-truth reporting."""
     return {
@@ -303,28 +343,34 @@ def detect_text(
         Tuple of ``(bboxes, stats)``:
           - ``bboxes``: List of EasyOCR-format bounding boxes for redaction.
           - ``stats``: Dict with ``total_detections``, ``low_confidence_count``,
-            ``safelisted_count``, ``ner_classified_count``, ``redacted_count``.
+            ``low_confidence_redacted_count``, ``safelisted_count``,
+            ``ner_classified_count``, ``redacted_count``.
 
     Raises:
         PixelRedactionError: If EasyOCR or NER classification raises an error.
+        ValueError: If ``ocr.low_confidence_action`` is not a known action.
     """
     bboxes = []
     stats: Dict[str, Any] = {
         'total_detections': 0,
         'low_confidence_count': 0,
+        'low_confidence_redacted_count': 0,
         'safelisted_count': 0,
         'ner_classified_count': 0,
         'redacted_count': 0,
     }
     # Per-region audit trail (one entry per OCR detection) for ground-truth
     # reporting/validation. Each entry: {bbox, ocr_text, confidence, decision}
-    # where decision is one of: 'redacted', 'safelisted', 'low_confidence'.
+    # where decision is one of: 'redacted', 'safelisted', 'low_confidence'
+    # (left for review) or 'low_confidence_redacted' (redacted unread, with
+    # ocr.low_confidence_action: redact).
     detections: List[Dict[str, Any]] = []
     ocr_settings = config.get('ocr', {})
 
     decoder = ocr_settings.get('decoder', 'beamsearch')
     beam_width = ocr_settings.get('beam_width', 5)
     confidence_threshold = ocr_settings.get('confidence_threshold', 0.4)
+    redact_unreadable = low_confidence_action(config) == 'redact'
 
     try:
         results = ocr_reader.readtext(
@@ -339,7 +385,13 @@ def detect_text(
         confident_results = []
         kept_bboxes = []  # detections left visible; redaction padding stops at them
         for (bbox, text, prob) in results:
-            if prob < confidence_threshold:
+            if prob < confidence_threshold and redact_unreadable:
+                # Unreadable text may be PHI: redact it instead of holding the file.
+                bboxes.append(bbox)
+                stats['low_confidence_redacted_count'] += 1
+                stats['redacted_count'] += 1
+                detections.append(_make_detection(bbox, text, prob, 'low_confidence_redacted'))
+            elif prob < confidence_threshold:
                 stats['low_confidence_count'] += 1
                 kept_bboxes.append(bbox)
                 detections.append(_make_detection(bbox, text, prob, 'low_confidence'))
@@ -860,6 +912,7 @@ class RedactPixelPHI(Transform):
         stats = {
             'total_detections':    sum(s.get('total_detections', 0) for s in acc),
             'low_confidence_count': sum(s.get('low_confidence_count', 0) for s in acc),
+            'low_confidence_redacted_count': sum(s.get('low_confidence_redacted_count', 0) for s in acc),
             'safelisted_count':    sum(s.get('safelisted_count', 0) for s in acc),
             'ner_classified_count': sum(s.get('ner_classified_count', 0) for s in acc),
             'redacted_count':      phi_pixels,

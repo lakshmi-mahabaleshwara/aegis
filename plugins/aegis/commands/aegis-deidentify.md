@@ -15,7 +15,8 @@ Execute (stderr is logs; the PHI-free JSON envelope is on stdout):
 ```
 
 Then report from the JSON envelope: `status`, files processed, header tags
-scrubbed, pixel decisions (redacted / safelisted / low_confidence), and whether
+scrubbed, pixel decisions (redacted / safelisted / low_confidence, and
+low_confidence_redacted when that option is on), and whether
 anything `needs_manual_review`. The envelope contains counts only — never echo
 verbatim OCR text or file contents.
 

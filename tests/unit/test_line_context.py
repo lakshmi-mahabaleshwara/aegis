@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 
 import numpy as np
 
-from monai_aegis.transforms.ner_classifier import PHIClassifier
+from monai_aegis.transforms.ner_classifier import PHIClassifier, flag_neighbours
 from monai_aegis.transforms.pixel import (
     _apply_line_context, apply_redaction, detect_text, group_text_lines, pad_redaction_boxes,
 )
@@ -120,6 +120,62 @@ class TestApplyLineContext(unittest.TestCase):
         self.assertEqual(flags, [True, False, False])
         clf._thread_local.pipeline.assert_not_called()
 
+    def test_time_beside_a_date_is_flagged_however_ocr_spaced_it(self):
+        # The date pattern on the joined line only accepts "HH:MM"; OCR often reads "HH: MM".
+        results = [(box(5, 43, 103, 61), "08/01/2021", 0.95), (box(109, 43, 161, 61), "23: 16", 0.99)]
+        self.assertEqual(_apply_line_context(results, [True, False], classifier({}), {'ner': {}}), [True, True])
+
+    def test_time_read_as_a_decimal_is_flagged_beside_a_date(self):
+        # "23.16" matches the clinical "standalone decimal" pattern, which line context never overrides.
+        clf = PHIClassifier({'ner': dict(NER_CFG, clinical_patterns=[r'^\d+\.\d+$'])})
+        clf._thread_local.pipeline = MagicMock(side_effect=fake_ner({}))
+        results = [(box(5, 43, 103, 61), "08/01/2021", 0.95), (box(109, 43, 161, 61), "23.16", 0.99)]
+        self.assertEqual(_apply_line_context(results, [True, False], clf, {'ner': {}}), [True, True])
+
+    def test_initial_after_a_name_is_flagged(self):
+        results = [(box(1, 0, 92, 26), "Okafor,", 1.0), (box(101, 7, 161, 25), "Jamie", 1.0),
+                   (box(169, 7, 190, 25), "6 .", 0.8)]         # OCR's reading of "G."
+        clf = classifier({'Okafor': 'PATIENT', 'Jamie': 'PATIENT'})
+        self.assertEqual(_apply_line_context(results, [True, True, False], clf, {'ner': {}}), [True, True, True])
+
+    def test_neighbours_follow_the_line_context_switch(self):
+        results = [(box(5, 43, 103, 61), "08/01/2021", 0.95), (box(109, 43, 161, 61), "23: 16", 0.99)]
+        flags = _apply_line_context(results, [True, False], classifier({}), {'ner': {'line_context': False}})
+        self.assertEqual(flags, [True, False])
+
+
+class TestFlagNeighbours(unittest.TestCase):
+    """A time beside a date and an initial after a name are PHI by what they stand next to."""
+
+    def test_time_after_a_date_in_every_ocr_reading(self):
+        for time in ("23:16", "23: 16", "23 :16", "23 16", "23.16", "23;16", "23:1Z", "O9:32", "9:32",
+                     "10:27:05", "10:27 PM"):
+            with self.subTest(time=time):
+                self.assertEqual(flag_neighbours(["08/01/2021", time], [True, False]), [True, True])
+        self.assertEqual(flag_neighbours(["Study 2021-08-01", "23: 16"], [True, False]), [True, True])
+
+    def test_time_before_a_date(self):
+        self.assertEqual(flag_neighbours(["23: 16", "08/01/2021"], [False, True]), [True, True])
+
+    def test_values_and_lone_times_are_not_flagged(self):
+        for fragments in (["08/01/2021", "MI 0.6"], ["08/01/2021", "2.8MHz"], ["08/01/2021", "0.5"],
+                          ["LUNG", "23:16"], ["TIs", "0.1"], ["Gn", "58"], ["08/01/2021", "B"]):
+            with self.subTest(fragments=fragments):
+                self.assertFalse(flag_neighbours(fragments, [False, False])[1])
+
+    def test_initial_or_suffix_after_a_flagged_name(self):
+        for initial in ("S.", "S", "6 .", "M", "Jr.", "III"):
+            with self.subTest(initial=initial):
+                self.assertEqual(flag_neighbours(["Riley", initial], [True, False]), [True, True])
+
+    def test_initial_needs_a_flagged_name_before_it(self):
+        self.assertEqual(flag_neighbours(["Riley", "S."], [False, False]), [False, False])
+        self.assertEqual(flag_neighbours(["Riley", "MI"], [True, False]), [True, False])   # not an initial
+        self.assertEqual(flag_neighbours(["08/01/2021", "S."], [True, False]), [True, False])
+
+    def test_never_removes_a_flag(self):
+        self.assertEqual(flag_neighbours(["LUNG", "MI 0.6"], [True, True]), [True, True])
+
 
 def text_image():
     """Black image, white "Brandy" (x 101-160) and an undetected "S." (x 169-183)."""
@@ -185,6 +241,19 @@ class TestPadRedactionBoxes(unittest.TestCase):
         b = [box(100, 10, 160, 28)]
         self.assertEqual(pad_redaction_boxes(b, [], 0, image=text_image()), b)
 
+    def test_crosses_the_anti_aliased_edge_of_a_letter(self):
+        # The first column of "K" in "Riley K." is mostly grey: anti-aliasing, not image content.
+        img = text_image()
+        img[9:23, 168] = 128
+        (out,) = pad_redaction_boxes([self.BRANDY], [], 1.5, image=img)
+        self.assertEqual(out, box(101, 7, 184 + 2, 25))
+
+    def test_a_wider_grey_run_still_stops_growth(self):
+        img = text_image()
+        img[9:23, 166:169] = 128            # three grey columns: image content, not a letter's edge
+        (out,) = pad_redaction_boxes([self.BRANDY], [], 1.5, image=img)
+        self.assertEqual(out, self.BRANDY)
+
 
 class TestDetectTextSplitName(unittest.TestCase):
     """End to end through detect_text: split name, split date, dropped initial."""
@@ -216,6 +285,29 @@ class TestDetectTextSplitName(unittest.TestCase):
         np.testing.assert_array_equal(out[7:23, 431:473], img[7:23, 431:473], "clinical label blanked")
         # Report rows keep the OCR box, not the padded one.
         self.assertIn([101, 7, 60, 18], [d['bbox'] for d in stats['detections']])
+
+    def test_misread_time_and_initial_removed_clinical_label_kept(self):
+        img = np.zeros((80, 500, 3), dtype=np.uint8)
+        for x0, x1, y0, y1 in [(1, 92, 7, 25), (101, 161, 7, 25), (169, 190, 7, 25),   # "Okafor," "Jamie" "6 ."
+                               (5, 103, 43, 61), (109, 161, 43, 61),                   # "08/01/2021" "23.16"
+                               (431, 473, 7, 23)]:                                     # "MI 0.6"
+            img[y0 + 2:y1 - 2, x0 + 2:x1 - 2:4] = 250
+        reader = MagicMock()
+        reader.readtext.return_value = [
+            (box(1, 7, 92, 25), "Okafor,", 1.0), (box(101, 7, 161, 25), "Jamie", 1.0),
+            (box(169, 7, 190, 25), "6 .", 0.8),
+            (box(5, 43, 103, 61), "08/01/2021", 0.95), (box(109, 43, 161, 61), "23.16", 0.99),
+            (box(431, 7, 473, 23), "MI 0.6", 1.0),
+        ]
+        clf = PHIClassifier({'ner': dict(NER_CFG, clinical_patterns=[r'^\d+\.\d+$', r'^MI\s+\d'])})
+        clf._thread_local.pipeline = MagicMock(side_effect=fake_ner({'Okafor': 'PATIENT', 'Jamie': 'PATIENT'}))
+        bboxes, stats = detect_text(img, reader, {'ocr': {'redaction_padding': 1.5}, 'ner': {}}, ner_classifier=clf)
+        out = apply_redaction(img, bboxes)
+
+        self.assertEqual(stats['redacted_count'], 5)
+        self.assertEqual(stats['safelisted_count'], 1)
+        self.assertFalse(out[:, :200].any(), "name, initial, date or time still visible")
+        np.testing.assert_array_equal(out[7:23, 431:473], img[7:23, 431:473], "clinical label blanked")
 
 
 if __name__ == "__main__":
