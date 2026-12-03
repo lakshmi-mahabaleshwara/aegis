@@ -353,7 +353,7 @@ When `ner.enabled: true`, each OCR-detected text goes through a layered pipeline
 | 2. Clinical patterns | `ner.clinical_patterns` | **Preserve** | `FH5.0`, `D 13.0`, `SC5-1N` |
 | 3. PHI heuristics | `ner.phi_heuristic_patterns` | **Redact** | `20260117-091825-6AAA` |
 | 4. Stanford NER | `ner.phi_labels` | **Redact if PHI** | Names, remaining identifiers |
-| 5. Line context | `ner.line_context` | **Redact** fragments inside a PHI span of their line, a time beside a date, an initial after a name | `Brandy S.` after `Robinson,`; `23:16`, `23: 16` or `23.16` after a date |
+| 5. Line context | `ner.line_context` | **Redact** fragments inside a PHI span of their line, a time beside a date, an initial after a name | `Brandy S.` after `Robinson,`; `23:16`, `23: 16`, `23.16` or `23` + `16` after a date |
 
 OCR returns a text line as separate fragments, and a fragment judged alone
 can lose what makes it PHI. Layer 5 joins the fragments of each line (same
@@ -362,7 +362,8 @@ apart), finds PHI spans in the joined line with layers 0, 3 and 4, and
 redacts every fragment a span covers. It only adds redaction; a fragment
 preserved by layers 1–2 stays visible, with two exceptions that are
 redacted with their neighbour: a time right beside a date, however OCR
-spaced or misread it (`23: 16`, `23.16`), and a middle initial or suffix
+spaced, misread or split it (`23: 16`, `23.16`, or `23` and `16` as two
+fragments with the colon lost), and a middle initial or suffix
 right after a name (`S.`, `6 .` for a misread `G.`, `Jr.`). To cover short
 tokens OCR drops (the `S.` in `Brandy S.`), a redaction box also grows
 sideways over adjacent pixels of its own text colour, up to

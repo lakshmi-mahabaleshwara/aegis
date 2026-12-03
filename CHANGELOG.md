@@ -63,6 +63,21 @@ that affect output are called out explicitly under **Changed**.
   tolerating OCR's spacing and look-alike characters, even where the
   clinical patterns would keep it alone. A time on its own, and values after
   a date (`MI 0.6`, `2.8MHz`), are not affected.
+- **A time OCR split without its colon was still left visible beside a
+  date.** The GPU benchmark on the 119 synthetic cine loops released 15
+  files with 12-31% of the date/time still on screen: OCR had read
+  "05/05/2021 19:20" as `05/05/2021 19` + `20`, "12/05/2020 22:04" as
+  `12/05/2020` + `22` + `04`, and "05/07/2023 07:27" as `05/07 /2023` +
+  `07 : 27`, and the rule above only recognised a whole `HH:MM`-shaped
+  fragment beside a date written without spaces. Line context now also
+  reads the line's fragments as one string and redacts every fragment
+  covered by a date (spaces allowed around its separators) with a time
+  right after or before it whose colon may be missing; the time must end,
+  or start, at a fragment boundary. A bare hour with no minutes, a number
+  running into a unit or a label (`20 cm`, `Gn 47`), and a lone number
+  before a date are not affected. Re-run with real OCR and NER, one file
+  of each affected patient now shows none of the date/time; scanner
+  markers on 60 synthetic frames are kept exactly as before.
 - **Middle initials were left visible after a redacted name.** Two causes:
   redaction padding stopped at the anti-aliased (grey) first column of the
   initial's letter, treating it as image content, so the initial OCR had
