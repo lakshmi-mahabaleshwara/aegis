@@ -34,19 +34,51 @@ logger = logging.getLogger(__name__)
 _DIGIT = r'[0-9OoIlSZ]'                    # a digit, or a letter OCR mistakes for one
 _DATE = r'(?:\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}|\d{4}[-/.]\d{1,2}[-/.]\d{1,2})'
 _DATE_AT_END = re.compile(rf'(?:^|\s){_DATE}\s*$')
-_DATE_AT_START = re.compile(rf'^\s*{_DATE}(?:\s|$)')
 _TIME_ONLY = re.compile(
     rf'^(?=.*\d)\s*{_DIGIT}{{1,2}}\s*[:;.,\s]\s*{_DIGIT}{{2}}(?:\s*[:;.]\s*{_DIGIT}{{2}})?'
     r'\s*(?:[AaPp]\.?\s*[Mm]\.?)?\s*$')
+# OCR also splits a date and time anywhere, often dropping the colon:
+# "05/05/2021 19" + "20", "12/05/2020" + "22" + "04", "05/07 /2023" + "07 : 27".
+# So the line's fragments are joined by newlines and searched as one string:
+# a date (spaces allowed around its separators) with a time right after or
+# right before it (the colon may be missing). The time must end, or start,
+# at a fragment boundary, so a value merely beginning with digits is not a time.
+_DATE_SPACED = (r'(?:\d{1,2}\s*[-/.]\s*\d{1,2}\s*[-/.]\s*\d{2,4}'
+                r'|\d{4}\s*[-/.]\s*\d{1,2}\s*[-/.]\s*\d{1,2})')
+_TIME_SPLIT = (rf'{_DIGIT}{{1,2}}\s*[:;.,]?\s*{_DIGIT}{{2}}(?:\s*[:;.]\s*{_DIGIT}{{2}})?'
+               r'(?:\s*[AaPp]\.?\s*[Mm]\.?)?')
+_DATE_THEN_TIME = re.compile(rf'(?<!\S)(?P<date>{_DATE_SPACED})\s+(?P<time>{_TIME_SPLIT})[ \t]*(?=\n|$)')
+_TIME_THEN_DATE = re.compile(rf'(?:^|(?<=\n))[ \t]*(?P<time>{_TIME_SPLIT})\s+(?P<date>{_DATE_SPACED})(?!\S)')
 _INITIAL_ONLY = re.compile(r'^\s*(?:[A-Za-z0-9]\s*\.?|(?i:jr|sr|ii|iii|iv)\.?)\s*$')
 _HAS_LETTER = re.compile(r'[A-Za-z]')
+
+
+def _date_time_fragments(fragments: List[str]) -> List[int]:
+    """Indices of the fragments a date and its time cover, the line read as one string."""
+    text, spans = '', []
+    for fragment in fragments:
+        if spans:
+            text += '\n'
+        spans.append((len(text), len(text) + len(fragment)))
+        text += fragment
+    hits = set()
+    for pattern in (_DATE_THEN_TIME, _TIME_THEN_DATE):
+        for m in pattern.finditer(text):
+            if not re.search(r'\d', m['time']):      # look-alike letters only ("lO SS"), not a time
+                continue
+            start, end = min(m.start('date'), m.start('time')), max(m.end('date'), m.end('time'))
+            hits.update(i for i, (s, e) in enumerate(spans) if s < end and e > start)
+    return sorted(hits)
 
 
 def flag_neighbours(fragments: List[str], flags: List[bool]) -> List[bool]:
     """Extend PHI flags along one OCR line to the pieces that belong to a neighbour.
 
     - A **time right after a date**, or right before one ("08/01/2021" +
-      "23: 16"), however OCR spaced or misread it. This holds even for a
+      "23: 16"), however OCR spaced, misread or split it: the colon may be
+      missing and the hour and minutes may be separate pieces, or the hour
+      may sit in the date's piece ("05/05/2021 19" + "20"). Every piece the
+      date and time cover is flagged, the date's too. This holds even for a
       piece the clinical patterns keep on its own ("23.16" looks like a
       decimal).
     - A **middle initial or name suffix** ("S.", "6 ." for a misread "G.",
@@ -64,12 +96,8 @@ def flag_neighbours(fragments: List[str], flags: List[bool]) -> List[bool]:
         The flags, with these neighbours added.
     """
     out = list(flags)
-    for i in range(1, len(fragments)):
-        prev, cur = fragments[i - 1], fragments[i]
-        if _TIME_ONLY.match(cur) and _DATE_AT_END.search(prev):
-            out[i] = True
-        if _TIME_ONLY.match(prev) and _DATE_AT_START.search(cur):
-            out[i - 1] = True
+    for i in _date_time_fragments(fragments):
+        out[i] = True
     for i in range(1, len(fragments)):
         prev, cur = fragments[i - 1], fragments[i]
         if (out[i - 1] and _INITIAL_ONLY.match(cur) and _HAS_LETTER.search(prev)

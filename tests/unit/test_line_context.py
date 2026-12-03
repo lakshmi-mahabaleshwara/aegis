@@ -157,6 +157,25 @@ class TestFlagNeighbours(unittest.TestCase):
     def test_time_before_a_date(self):
         self.assertEqual(flag_neighbours(["23: 16", "08/01/2021"], [False, True]), [True, True])
 
+    def test_time_split_by_ocr_beside_a_date(self):
+        # Readings from the GPU benchmark: OCR dropped the colon and split the time,
+        # or put a space inside the date. The date's piece is flagged too.
+        for fragments in (["05/05/2021 19", "20"], ["12/05/2020", "22", "04"], ["05/07 /2023", "07 : 27"],
+                          ["Study 2021-08-01 23", "16"], ["22", "04", "12/05/2020"], ["19", "20 05/05/2021"]):
+            with self.subTest(fragments=fragments):
+                self.assertEqual(flag_neighbours(fragments, [False] * len(fragments)), [True] * len(fragments))
+
+    def test_split_time_must_be_whole_pieces(self):
+        # A bare hour with no minutes, a number that continues into a unit or a label,
+        # look-alike letters with no digit, and a lone number before a date are left alone.
+        for fragments, flags in ((["08/01/2021", "22", "Gn 47"], [True, False, False]),
+                                 (["05/05/2021 19", "20 cm"], [True, False]),
+                                 (["12/05/2020", "Gn", "47"], [True, False, False]),
+                                 (["08/01/2021", "lO SS"], [True, False]),
+                                 (["47", "08/01/2021"], [False, True])):
+            with self.subTest(fragments=fragments):
+                self.assertEqual(flag_neighbours(fragments, flags), flags)
+
     def test_values_and_lone_times_are_not_flagged(self):
         for fragments in (["08/01/2021", "MI 0.6"], ["08/01/2021", "2.8MHz"], ["08/01/2021", "0.5"],
                           ["LUNG", "23:16"], ["TIs", "0.1"], ["Gn", "58"], ["08/01/2021", "B"]):
@@ -307,6 +326,26 @@ class TestDetectTextSplitName(unittest.TestCase):
         self.assertEqual(stats['redacted_count'], 5)
         self.assertEqual(stats['safelisted_count'], 1)
         self.assertFalse(out[:, :200].any(), "name, initial, date or time still visible")
+        np.testing.assert_array_equal(out[7:23, 431:473], img[7:23, 431:473], "clinical label blanked")
+
+    def test_time_split_without_its_colon_removed_clinical_label_kept(self):
+        # The benchmark's reading of "12/05/2020 22:04": three pieces, the colon lost.
+        img = np.zeros((80, 500, 3), dtype=np.uint8)
+        for x0, x1, y0, y1 in [(5, 103, 43, 61), (109, 133, 43, 61), (139, 161, 43, 61),   # date, "22", "04"
+                               (431, 473, 7, 23)]:                                         # "MI 0.6"
+            img[y0 + 2:y1 - 2, x0 + 2:x1 - 2:4] = 250
+        reader = MagicMock()
+        reader.readtext.return_value = [
+            (box(5, 43, 103, 61), "12/05/2020", 0.99), (box(109, 43, 133, 61), "22", 1.0),
+            (box(139, 43, 161, 61), "04", 0.99), (box(431, 7, 473, 23), "MI 0.6", 1.0),
+        ]
+        clf = PHIClassifier({'ner': dict(NER_CFG, clinical_patterns=[r'^MI\s+\d'])})
+        clf._thread_local.pipeline = MagicMock(side_effect=fake_ner({}))
+        bboxes, stats = detect_text(img, reader, {'ocr': {'redaction_padding': 1.5}, 'ner': {}}, ner_classifier=clf)
+        out = apply_redaction(img, bboxes)
+
+        self.assertEqual(stats['redacted_count'], 3)
+        self.assertFalse(out[40:65, :200].any(), "date or time still visible")
         np.testing.assert_array_equal(out[7:23, 431:473], img[7:23, 431:473], "clinical label blanked")
 
 
