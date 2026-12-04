@@ -75,9 +75,11 @@ that affect output are called out explicitly under **Changed**.
   right after or before it whose colon may be missing; the time must end,
   or start, at a fragment boundary. A bare hour with no minutes, a number
   running into a unit or a label (`20 cm`, `Gn 47`), and a lone number
-  before a date are not affected. Re-run with real OCR and NER, one file
-  of each affected patient now shows none of the date/time; scanner
-  markers on 60 synthetic frames are kept exactly as before.
+  before a date are not affected. Re-run on all 119 loops with real OCR
+  and NER, old and new rule on the same OCR output: date/time boxes fully
+  removed rose from 86.6% to 100%, files with every PHI box removed from
+  103 to 119, and no other box changed (every scanner marker is kept as
+  before).
 - **Middle initials were left visible after a redacted name.** Two causes:
   redaction padding stopped at the anti-aliased (grey) first column of the
   initial's letter, treating it as image content, so the initial OCR had
